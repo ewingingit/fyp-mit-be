@@ -1,0 +1,287 @@
+{
+  "info": {
+    "_postman_id": "f9e9d9c0-7b5a-4b1a-8c3d-2e4f6a7b8c9d",
+    "name": "MIT Prototype API",
+    "schema": "https://schema.getpostman.com/schema/collection/v2.1.0.json",
+    "description": "Melodic Intonation Therapy API - OpenUTAU + DiffSinger synthesis workflow + existing phrase/session/attempt endpoints"
+  },
+  "item": [
+    {
+      "name": "OpenUTAU + DiffSinger Synthesis",
+      "item": [
+        {
+          "name": "Create Phrase (async job)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "body": {
+              "mode": "json",
+              "json": {
+                "text": "I want water",
+                "question_prompt": "You are thirsty. What do you say?"
+              }
+            },
+            "url": {
+              "raw": "{{base_url}}/api/v1/phrases",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "phrases"
+              ]
+            }
+          }
+        },
+        {
+          "name": "List Synthesis Jobs",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/synthesis-jobs",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "synthesis-jobs"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Get Synthesis Job",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/synthesis-jobs/{{job_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "synthesis-jobs",
+                "{{job_id}}"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Import WAV to Complete Job",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "multipart/form-data",
+                "type": "text"
+              }
+            ],
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "wav_file",
+                  "value": "{{wav_file_path}}",
+                  "type": "file"
+                }
+              ]
+            },
+            "url": {
+              "raw": "{{base_url}}/api/v1/synthesis-jobs/{{job_id}}/import",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "synthesis-jobs",
+                "{{job_id}}",
+                "import"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "Phrase & Audio Endpoints",
+      "item": [
+        {
+          "name": "List Phrases",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/phrases",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "phrases"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Get Phrase Audio",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/phrases/{{phrase_id}}/reference-audio",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "phrases",
+                "{{phrase_id}}",
+                "reference-audio"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "Sessions & Attempts",
+      "item": [
+        {
+          "name": "Create Session",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "body": {
+              "mode": "json",
+              "json": {
+                "phrase_id": "{{phrase_id}}"
+              }
+            },
+            "url": {
+              "raw": "{{base_url}}/api/v1/sessions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "sessions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Submit Attempt (multipart)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "multipart/form-data",
+                "type": "text"
+              }
+            ],
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "metadata",
+                  "value": "{\"phase_number\":3,\"attempt_number\":1,\"tap_timestamps_ms\":[0,1090.9,2181.8,3272.7],\"active_start_ms\":0,\"active_end_ms\":10000,\"recording_filename\":\"test.wav\",\"recording_content_type\":\"audio/wav\"}",
+                  "type": "text"
+                },
+                {
+                  "key": "recording",
+                  "value": "{{recording_file_path}}",
+                  "type": "file"
+                }
+              ]
+            },
+            "url": {
+              "raw": "{{base_url}}/api/v1/sessions/{{session_id}}/attempts",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "sessions",
+                "{{session_id}}",
+                "attempts"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Get Attempt",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/attempts/{{attempt_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "attempts",
+                "{{attempt_id}}"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Override Attempt",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "body": {
+              "mode": "json",
+              "json": {}
+            },
+            "url": {
+              "raw": "{{base_url}}/api/v1/attempts/{{attempt_id}}/override",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "attempts",
+                "{{attempt_id}}",
+                "override"
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

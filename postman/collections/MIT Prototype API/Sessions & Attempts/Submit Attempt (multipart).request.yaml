@@ -1,0 +1,16 @@
+$kind: http-request
+url: "{{base_url}}/api/v1/sessions/{{session_id}}/attempts"
+method: POST
+headers:
+  Content-Type: multipart/form-data
+body:
+  type: formdata
+  content:
+    - type: text
+      key: metadata
+      value: '{"phase_number":3,"attempt_number":1,"tap_timestamps_ms":[0,1090.9,2181.8,3272.7],"active_start_ms":0,"active_end_ms":10000,"recording_filename":"test.wav","recording_content_type":"audio/wav"}'
+    - type: file
+      key: recording
+      src:
+        - "{{recording_file_path}}"
+order: 2000

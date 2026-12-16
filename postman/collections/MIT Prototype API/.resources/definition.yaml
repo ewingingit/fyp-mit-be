@@ -1,0 +1,4 @@
+$kind: collection
+description: Melodic Intonation Therapy API - OpenUTAU + DiffSinger synthesis workflow + existing phrase/session/attempt endpoints
+variables:
+  base_url: ""

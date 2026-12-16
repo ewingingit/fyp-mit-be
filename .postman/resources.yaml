@@ -1,0 +1,13 @@
+# Use this workspace to collaborate
+workspace:
+  id: 4d84f413-c6c8-4f65-84cb-e8bea6807bc3
+
+cloudResources:
+  collections:
+    ../postman/collections/MIT Prototype API: eb1a40d1-39d5-42d8-ba0b-b9a4bee2145c
+
+# All resources in the `postman/` folder are automatically registered in Local View.
+# Point to additional files outside the `postman/` folder to register them individually. Example:
+#localResources:
+#  collections:
+#    - ../tests/E2E Test Collection/

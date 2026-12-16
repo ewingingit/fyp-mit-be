@@ -1,0 +1,18 @@
+fastapi
+uvicorn
+pydantic
+python-multipart
+python-dotenv
+supabase
+
+# Synthesis: OpenUTAU USTX project generation (external DiffSinger rendering)
+ruamel.yaml
+
+# Synthesis + DSP evaluation
+numpy
+scipy
+librosa
+soundfile
+praat-parselmouth
+cmudict
+g2p-en

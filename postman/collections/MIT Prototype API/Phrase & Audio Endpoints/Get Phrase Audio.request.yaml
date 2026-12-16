@@ -1,0 +1,8 @@
+$kind: http-request
+url: "{{base_url}}/api/v1/phrases/:phrase_id/reference-audio"
+method: GET
+pathVariables:
+  - key: phrase_id
+    value: 21f9cf76-70bb-4633-9b1c-f0b47df0ff4d
+    description: ""
+order: 2000

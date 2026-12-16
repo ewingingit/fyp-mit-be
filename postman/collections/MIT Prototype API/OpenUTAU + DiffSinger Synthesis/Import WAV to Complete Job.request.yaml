@@ -1,0 +1,13 @@
+$kind: http-request
+url: "{{base_url}}/api/v1/synthesis-jobs/{{job_id}}/import"
+method: POST
+headers:
+  Content-Type: multipart/form-data
+body:
+  type: formdata
+  content:
+    - type: file
+      key: wav_file
+      src:
+        - "{{wav_file_path}}"
+order: 4000
