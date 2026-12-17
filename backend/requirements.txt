@@ -1,18 +1,23 @@
 fastapi
 uvicorn
 pydantic
+pydantic-settings
 python-multipart
 python-dotenv
 supabase
 
-# Synthesis: OpenUTAU USTX project generation (external DiffSinger rendering)
-ruamel.yaml
+# TTS: Kokoro-82M (local, no cloud fallback)
+kokoro==0.9.4
+misaki[en]==0.9.4
+torch
+torchaudio
+soundfile
+huggingface_hub
 
 # Synthesis + DSP evaluation
 numpy
 scipy
 librosa
-soundfile
 praat-parselmouth
 cmudict
 g2p-en

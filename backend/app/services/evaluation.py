@@ -31,7 +31,7 @@ from typing import Final
 
 import numpy as np
 
-from ..constants import T_BEAT_MS
+from ..core.constants import T_BEAT_MS
 from .audio_normalization import (
     MIN_ACTIVE_DURATION_MS,
     AudioNormalizationError,

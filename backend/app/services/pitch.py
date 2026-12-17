@@ -31,7 +31,7 @@ from typing import Final
 import librosa
 import numpy as np
 
-from ..constants import F_HIGH_HZ, F_LOW_HZ
+from ..core.constants import F_HIGH_HZ, F_LOW_HZ
 from .dtw_alignment import run_dtw
 from .pronunciation import (
     HOP_LENGTH_SAMPLES,

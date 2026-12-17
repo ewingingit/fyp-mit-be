@@ -32,13 +32,14 @@ yarn-error.*
 
 # local env files
 .env*.local
-*/venv
+.env
+venv/
+.venv/
 # typescript
 *.tsbuildinfo
 # python
 __pycache__/
 *.py[cod]
-example
 /.pytest_cache
 /.mypy_cache
 /.ruff_cache

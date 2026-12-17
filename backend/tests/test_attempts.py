@@ -6,41 +6,35 @@ from uuid import uuid4
 
 import numpy as np
 import pytest
-from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from backend.app.constants import AUDIO_SAMPLE_RATE_HZ, F_HIGH_HZ, F_LOW_HZ, T_BEAT_MS
-from backend.app.routers.attempts import router, set_repository
+from backend.app.main import app
+from backend.app.routers.attempts import set_repository
 from backend.app.services.audio_normalization import SHARED_TEMP_DIR
 from backend.app.services.audio_utils import encode_wav_bytes
+from backend.app.services.intoned_synthesis import IntonedSynthesisService
 from backend.app.services.session_persistence import InMemorySessionRepository
 from backend.app.services.syllable_stress import (
     HeuristicSyllabificationBackend,
     SyllableStressService,
 )
-SR = AUDIO_SAMPLE_RATE_HZ
+from backend.app.services.tts_base import SyntheticTts
 
-
-def _make_reference(text: str = "I want water"):
-    plan = SyllableStressService(backend=HeuristicSyllabificationBackend()).plan(text)
-    n = len(plan.syllables)
-    onsets = [round(i * T_BEAT_MS, 1) for i in range(n)]
-    f0s = [F_HIGH_HZ if s.stress == "high" else F_LOW_HZ for s in plan.syllables]
-    beat_samples = round(T_BEAT_MS / 1000.0 * SR)
-    samples = np.zeros(beat_samples * n, dtype=np.float64)
-    voiced = round(beat_samples * 0.6)
-    for i, f0 in enumerate(f0s):
-        t = np.arange(voiced, dtype=np.float64) / SR
-        env = np.sin(np.pi * np.arange(voiced) / max(1, voiced - 1)) ** 2
-        tone = 0.3 * np.sin(2.0 * np.pi * f0 * t) + 0.05 * np.sin(2.0 * np.pi * 2.0 * f0 * t)
-        samples[i * beat_samples : i * beat_samples + voiced] = tone * env
-    wav_bytes = encode_wav_bytes(samples, SR)
-    return wav_bytes, onsets, f0s
+SR = 16_000
 
 
 def rendered_reference() -> tuple[bytes, list[float], list[float], int]:
-    wav_bytes, onsets, f0s = _make_reference()
-    return wav_bytes, onsets, f0s, len(onsets)
+    service = IntonedSynthesisService(
+        tts=SyntheticTts(),
+        stress_service=SyllableStressService(backend=HeuristicSyllabificationBackend()),
+    )
+    rendered = service.synthesize("I want water", "attempts-test")
+    return (
+        rendered.wav_bytes,
+        rendered.syllable_onsets_ms,
+        rendered.reference_f0_hz,
+        len(rendered.syllable_onsets_ms),
+    )
 
 
 def make_repository() -> tuple[InMemorySessionRepository, str, bytes]:
@@ -67,8 +61,6 @@ def make_repository() -> tuple[InMemorySessionRepository, str, bytes]:
 @pytest.fixture
 def client_and_repo() -> tuple[TestClient, InMemorySessionRepository]:
     repo, _phrase_id, _reference = make_repository()
-    app = FastAPI()
-    app.include_router(router)
     set_repository(repo)
     return TestClient(app), repo
 
@@ -77,7 +69,7 @@ def create_session(client: TestClient, repo: InMemorySessionRepository) -> str:
     phrase_id = next(iter(repo.phrases))
     response = client.post("/api/v1/sessions", json={"phrase_id": phrase_id})
     assert response.status_code == 201, response.text
-    body = response.json()
+    body = response.json()["data"]
     assert body["current_phase"] == 1
     assert body["status"] == "in_progress"
     assert body["final_pronunciation_score"] is None
@@ -121,8 +113,7 @@ def test_session_creation_unknown_not_ready_phrase_safe_errors(
     client, repo = client_and_repo
     unknown = client.post("/api/v1/sessions", json={"phrase_id": str(uuid4())})
     assert unknown.status_code == 404
-    assert unknown.json()["detail"]["code"] == "PHRASE_NOT_FOUND"
-    assert unknown.json()["detail"]["message"]
+    assert unknown.json()["message"].startswith("PHRASE_NOT_FOUND")
 
     phrase_id = next(iter(repo.phrases))
     phrase_row = dict(repo.phrases[phrase_id])
@@ -130,16 +121,15 @@ def test_session_creation_unknown_not_ready_phrase_safe_errors(
     phrase_row["reference_audio_path"] = None
     not_ready = client.post("/api/v1/sessions", json={"phrase_id": phrase_id})
     assert not_ready.status_code == 422
-    assert not_ready.json()["detail"]["code"] == "PHRASE_NOT_READY"
+    assert not_ready.json()["message"].startswith("PHRASE_NOT_READY")
     assert "secret" not in not_ready.text.lower()
 
     phrase_row["reference_audio_path"] = "x/ref_55bpm.wav"
     phrase_row["syllable_onsets_ms"] = []
     assert (
-        client.post("/api/v1/sessions", json={"phrase_id": phrase_id}).json()["detail"][
-            "code"
-        ]
-        == "PHRASE_NOT_READY"
+        client.post("/api/v1/sessions", json={"phrase_id": phrase_id}).json()["message"].startswith(
+            "PHRASE_NOT_READY"
+        )
     )
 
 
@@ -162,13 +152,12 @@ def test_attempt_multipart_shapes_web_android_pending_fields_recording_path_and_
     # safe invalid recording error rather than an extension-only accept.
     if response.status_code != 201:
         assert response.status_code == 422
-        assert response.json()["detail"]["code"] in {
-            "INVALID_AUDIO",
-            "AUDIO_TOO_SHORT",
-            "UNSUPPORTED_RECORDING",
-        }
+        assert any(
+            response.json()["message"].startswith(code)
+            for code in {"INVALID_AUDIO", "AUDIO_TOO_SHORT", "UNSUPPORTED_RECORDING"}
+        )
         return
-    pending = response.json()
+    pending = response.json()["data"]
     assert pending["evaluation_status"] in {
         "pending",
         "processing",
@@ -199,7 +188,7 @@ def test_attempt_multipart_shapes_web_android_pending_fields_recording_path_and_
 
     fetched = client.get(f"/api/v1/attempts/{attempt_id}")
     assert fetched.status_code == 200
-    assert fetched.json()["evaluation_status"] in {
+    assert fetched.json()["data"]["evaluation_status"] in {
         "pending",
         "processing",
         "completed",
@@ -230,7 +219,7 @@ def test_attempt_validation_unsupported_phase_invalid_metadata_unknown_session_e
     bad_phase["phase_number"] = 1
     response = post(session_id, bad_phase)
     assert response.status_code == 422  # type: ignore[attr-defined]
-    assert response.json()["detail"]["code"] == "UNSUPPORTED_PHASE"  # type: ignore[attr-defined]
+    assert response.json()["message"].startswith("UNSUPPORTED_PHASE")  # type: ignore[attr-defined]
 
     bad_mutations: list[dict[str, object]] = [
         {"attempt_number": 0},
@@ -256,20 +245,18 @@ def test_attempt_validation_unsupported_phase_invalid_metadata_unknown_session_e
             data={"metadata": body},
         )
         assert result.status_code == 422, result.text
-        assert result.json()["detail"]["code"] in {
-            "INVALID_METADATA",
-            "INVALID_TRIM",
-            "AUDIO_TOO_SHORT",
-            "INVALID_AUDIO",
-        }
+        assert any(
+            result.json()["message"].startswith(code)
+            for code in {"INVALID_METADATA", "INVALID_TRIM", "AUDIO_TOO_SHORT", "INVALID_AUDIO"}
+        )
 
     unknown = post(str(uuid4()), metadata())
     assert unknown.status_code == 404  # type: ignore[attr-defined]
-    assert unknown.json()["detail"]["code"] == "SESSION_NOT_FOUND"  # type: ignore[attr-defined]
+    assert unknown.json()["message"].startswith("SESSION_NOT_FOUND")  # type: ignore[attr-defined]
 
     empty = post(session_id, metadata(attempt_number=2), content=b"")
     assert empty.status_code == 422  # type: ignore[attr-defined]
-    assert empty.json()["detail"]["code"] == "EMPTY_AUDIO"  # type: ignore[attr-defined]
+    assert empty.json()["message"].startswith("EMPTY_AUDIO")  # type: ignore[attr-defined]
 
     short = post(
         session_id,
@@ -277,17 +264,17 @@ def test_attempt_validation_unsupported_phase_invalid_metadata_unknown_session_e
         content=encode_wav_bytes(np.zeros(100), SR),
     )
     assert short.status_code == 422  # type: ignore[attr-defined]
-    assert short.json()["detail"]["code"] == "AUDIO_TOO_SHORT"  # type: ignore[attr-defined]
+    assert short.json()["message"].startswith("AUDIO_TOO_SHORT")  # type: ignore[attr-defined]
 
     invalid = post(session_id, metadata(attempt_number=2), content=b"this is not audio")
     assert invalid.status_code == 422  # type: ignore[attr-defined]
-    assert invalid.json()["detail"]["code"] == "INVALID_AUDIO"  # type: ignore[attr-defined]
+    assert invalid.json()["message"].startswith("INVALID_AUDIO")  # type: ignore[attr-defined]
 
     unsupported = post(
         session_id, metadata(attempt_number=2), filename="recording.txt", content=b"x"
     )
     assert unsupported.status_code == 422  # type: ignore[attr-defined]
-    assert unsupported.json()["detail"]["code"] == "UNSUPPORTED_RECORDING"  # type: ignore[attr-defined]
+    assert unsupported.json()["message"].startswith("UNSUPPORTED_RECORDING")  # type: ignore[attr-defined]
 
 
 def test_duplicate_attempt_number_per_phase_not_overwrite_and_do_not_corrupt_other_phase(
@@ -341,7 +328,7 @@ def test_override_failed_attempt_no_score_fabrication_progression_summary_and_un
 
     unknown = client.post(f"/api/v1/attempts/{uuid4()}/override")
     assert unknown.status_code == 404
-    assert unknown.json()["detail"]["code"] == "ATTEMPT_NOT_FOUND"
+    assert unknown.json()["message"].startswith("ATTEMPT_NOT_FOUND")
 
     attempt_id = str(uuid4())
     repo.attempts[attempt_id] = {
@@ -363,7 +350,7 @@ def test_override_failed_attempt_no_score_fabrication_progression_summary_and_un
     }
     response = client.post(f"/api/v1/attempts/{attempt_id}/override")
     assert response.status_code == 200, response.text
-    body = response.json()
+    body = response.json()["data"]
     assert body["passed"] is True
     assert body["overridden"] is True
     assert body["evaluation_status"] == "failed"

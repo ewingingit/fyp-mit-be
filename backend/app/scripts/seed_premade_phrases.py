@@ -1,20 +1,21 @@
 """Pre-seed the required prototype phrases ("I want water" + "Sleepy").
 
-With the OpenUTAU + DiffSinger external-render workflow, seeding generates the
-OpenUTAU USTX project, inserts the phrase row (with no audio yet), and records a
-synthesis job in ``awaiting_render`` state.  Audio is produced later by an
-operator in OpenUTAU and imported via the synthesis-job import endpoint.
-
+Runs the full FR-PHR-03 pipeline (syllable/stress planning -> intoned synthesis
+-> private storage upload -> DB insert) for each required pre-seeded phrase.
 Idempotent per normalized phrase text: existing rows are checked first and are
-never deleted, overwritten, or duplicated.  Blockers (missing voicebank config,
-project generation failure, or Supabase setup/access) are reported explicitly
-and the script exits non-zero.  It never inserts rows with fabricated audio.
+never deleted, overwritten, or duplicated.
 
-Run from repository root:::
+Blocker reporting: if local Kokoro (base TTS), Praat, synthesis dependencies, or
+Supabase setup/access block rendering/upload/insert, the script reports the
+failure explicitly and exits non-zero.  It never inserts rows with fabricated
+audio, null placeholders, or local temporary paths.
+
+Run from repository root (with backend runtime dependencies + a local Kokoro
+model configured; see ``backend.app.services.tts_base``)::
 
     python -m backend.app.scripts.seed_premade_phrases
 
-or from ``backend/``:::
+or from ``backend/``::
 
     python -m app.scripts.seed_premade_phrases
 """
@@ -28,18 +29,18 @@ from uuid import uuid4
 
 from dotenv import load_dotenv
 
-from ..constants import REFERENCE_OBJECT_PATH_TEMPLATE
-from ..services.openutau_project import (
-    OpenUtauProjectError,
-    OpenUtauProjectGenerator,
-    load_voicebank_config,
+from ..core.constants import (
+    REFERENCE_OBJECT_PATH_TEMPLATE,
 )
-from ..services.structured_phrase import (
-    StructuredPhraseError,
-    build_structured_phrase,
+from ..services.intoned_synthesis import (
+    IntonedPhraseAudio,
+    IntonedSynthesisService,
+    SynthesisDependencyError,
+    SynthesisError,
+    upload_intoned_audio,
 )
-from ..services.synthesis_jobs import create_job
 from ..services.syllable_stress import SyllableStressService
+from ..services.tts_base import TtsUnavailableError, get_base_tts
 from ..supabase_client import get_supabase_client
 
 load_dotenv(Path(__file__).resolve().parents[2] / ".env")
@@ -95,19 +96,22 @@ def _insert_phrase(
     syllables: list[dict],
     onsets: list[float],
     f0s: list[float],
-    phrase_id: str,
-    created_at: str,
+    object_path: str,
+    phrase_id: str | None = None,
+    created_at: str | None = None,
 ) -> dict:
+    reserved_id = phrase_id or str(uuid4())
+    timestamp = created_at or datetime.now(UTC).isoformat()
     payload = {
-        "id": phrase_id,
+        "id": reserved_id,
         "text": text,
         "question_prompt": question_prompt,
         "bpm": _BPM,
         "syllables": syllables,
         "syllable_onsets_ms": [float(value) for value in onsets],
-        "reference_audio_path": None,
+        "reference_audio_path": object_path,
         "reference_f0_hz": [float(value) for value in f0s],
-        "created_at": created_at,
+        "created_at": timestamp,
     }
     client = get_supabase_client()
     response = (
@@ -146,14 +150,12 @@ def _remove_phrase_record(phrase_id: str) -> None:
         pass
 
 
-def _cleanup_partial(phrase_id: str, *, db_row_may_exist: bool) -> None:
-    _remove_storage_object(phrase_id)
-    if db_row_may_exist:
-        _remove_phrase_record(phrase_id)
-
-
-def seed_premade_phrase(text: str, question_prompt: str) -> SeedResult:
-    """Generate a project + phrase + job for one pre-seeded phrase; idempotent."""
+def seed_premade_phrase(
+    text: str,
+    question_prompt: str,
+    synthesis_service: IntonedSynthesisService | None = None,
+) -> SeedResult:
+    """Synthesize + upload + insert one pre-seeded phrase; idempotent per text."""
 
     normalized_text = _normalize_text(text)
     normalized_question = _normalize_text(question_prompt) or "What would you like to say?"
@@ -170,58 +172,78 @@ def seed_premade_phrase(text: str, question_prompt: str) -> SeedResult:
         return SeedResult(text=normalized_text, status="skipped", phrase_id=existing_id)
 
     phrase_id = str(uuid4())
+    object_path = REFERENCE_OBJECT_PATH_TEMPLATE.format(phrase_id=phrase_id)
     try:
-        config = load_voicebank_config()
-        if not config.configured:
-            return SeedResult(
-                text=normalized_text,
-                status="failed",
-                error="VOICEBANK_UNAVAILABLE: OPENUTAU_SINGER is not configured.",
-            )
-
-        structured = build_structured_phrase(
-            normalized_text,
+        synthesis = synthesis_service or IntonedSynthesisService(
+            tts=get_base_tts(),
             stress_service=SyllableStressService(),
         )
-        project_path = OpenUtauProjectGenerator(config).write(structured, phrase_id)
+        audio: IntonedPhraseAudio = synthesis.synthesize(normalized_text, phrase_id)
+        uploaded_object_path = upload_intoned_audio(phrase_id, audio.wav_bytes)
+        if uploaded_object_path != object_path:
+            raise RuntimeError("Upload returned an unexpected object path.")
 
         syllables = [
-            {
-                "text": syllable.text,
-                "stress": "high" if syllable.stressed else "low",
-                "onset_ms": syllable.onset_ms,
-            }
-            for syllable in structured.syllables
+            {"text": segment.text, "stress": segment.stress, "onset_ms": float(segment.onset_ms)}
+            for segment in audio.plan.syllables
         ]
-        onsets = [syllable.onset_ms for syllable in structured.syllables]
-        f0s = [syllable.f0_hz for syllable in structured.syllables]
-        if not (len(syllables) == len(onsets) == len(f0s) and syllables):
-            raise StructuredPhraseError("Rendered syllable metadata counts do not match.")
+        onsets = [float(value) for value in audio.syllable_onsets_ms]
+        f0s = [float(value) for value in audio.reference_f0_hz]
+        n = len(syllables)
+        if not (n == len(onsets) == len(f0s)):
+            raise SynthesisError("Rendered syllable metadata counts do not match.")
+        if n == 0:
+            raise SynthesisError("No syllables were rendered.")
 
-        _insert_phrase(
+        inserted = _insert_phrase(
             text=normalized_text,
             question_prompt=normalized_question,
             syllables=syllables,
             onsets=onsets,
             f0s=f0s,
+            object_path=object_path,
             phrase_id=phrase_id,
             created_at=datetime.now(UTC).isoformat(),
         )
-        create_job(phrase_id, status="awaiting_render", project_path=str(project_path))
-        return SeedResult(text=normalized_text, status="seeded", phrase_id=phrase_id)
-    except StructuredPhraseError as exc:
+        returned_id = str(inserted.get("id") or phrase_id)
+        return SeedResult(text=normalized_text, status="seeded", phrase_id=returned_id)
+    except SynthesisDependencyError as exc:
+        _cleanup_partial(phrase_id, db_row_may_exist=True)
+        return SeedResult(text=normalized_text, status="failed", error=f"TTS_UNAVAILABLE: {exc}")
+    except TtsUnavailableError as exc:
+        _cleanup_partial(phrase_id, db_row_may_exist=True)
+        return SeedResult(text=normalized_text, status="failed", error=f"TTS_UNAVAILABLE: {exc}")
+    except SynthesisError as exc:
         _cleanup_partial(phrase_id, db_row_may_exist=True)
         return SeedResult(text=normalized_text, status="failed", error=f"SYNTHESIS_FAILED: {exc}")
-    except OpenUtauProjectError as exc:
+    except Exception as exc:  # noqa: BLE001 - explicit storage/db/synthesis blocker
+        # Distinguish missing local TTS setup where possible while returning a
+        # failed result (never a fabricated ready phrase).
+        if _is_tts_configuration_blocker(exc):
+            error = f"TTS_UNAVAILABLE: {type(exc).__name__}"
+        else:
+            error = f"STORAGE_OR_DB_FAILED: {type(exc).__name__}"
         _cleanup_partial(phrase_id, db_row_may_exist=True)
-        return SeedResult(text=normalized_text, status="failed", error=f"SYNTHESIS_FAILED: {exc}")
-    except Exception as exc:  # noqa: BLE001 - explicit storage/db/project blocker
-        _cleanup_partial(phrase_id, db_row_may_exist=True)
-        return SeedResult(
-            text=normalized_text,
-            status="failed",
-            error=f"STORAGE_OR_DB_FAILED: {type(exc).__name__}",
-        )
+        return SeedResult(text=normalized_text, status="failed", error=error)
+
+
+def _is_tts_configuration_blocker(exc: BaseException) -> bool:
+    name = type(exc).__name__.lower()
+    message = str(exc).lower()
+    return (
+        name in {"tsunavailableerror", "ttsunavailableerror"}
+        or "kokoro" in message
+        or "torch" in message
+        or "misaki" in message
+        or "praat" in message
+        or "parselmouth" in message
+    )
+
+
+def _cleanup_partial(phrase_id: str, *, db_row_may_exist: bool) -> None:
+    _remove_storage_object(phrase_id)
+    if db_row_may_exist:
+        _remove_phrase_record(phrase_id)
 
 
 def run_premade_phrase_seeds() -> list[SeedResult]:

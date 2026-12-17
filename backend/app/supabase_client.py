@@ -14,11 +14,12 @@ Security boundary:
 
 from __future__ import annotations
 
-import os
 from functools import lru_cache
 from typing import Final
 
 from supabase import Client, create_client
+
+from .core.config import config
 
 SUPABASE_URL_ENV: Final[str] = "SUPABASE_URL"
 SUPABASE_SERVICE_ROLE_KEY_ENV: Final[str] = "SUPABASE_SERVICE_ROLE_KEY"
@@ -36,13 +37,13 @@ class SupabaseConfigurationError(RuntimeError):
 def get_supabase_client() -> Client:
     """Return a process-wide Supabase client authenticated with service role.
 
-    Reads ``SUPABASE_URL`` and ``SUPABASE_SERVICE_ROLE_KEY`` from server
-    environment variables.  Secret values are never included in error messages.
+    Reads ``SUPABASE_URL`` and ``SUPABASE_SERVICE_ROLE_KEY`` from centralized
+    configuration.  Secret values are never included in error messages.
 
     Raises:
-        SupabaseConfigurationError: if required environment variables are not
-            set.  The caller should return a structured API error; contract
-            checks can import this module without Supabase configured.
+        SupabaseConfigurationError: if required credentials are not set.  The
+            caller should return a structured API error; contract checks can
+            import this module without Supabase configured.
     """
 
     return _get_cached_supabase_client()
@@ -50,7 +51,10 @@ def get_supabase_client() -> Client:
 
 @lru_cache(maxsize=1)
 def _get_cached_supabase_client() -> Client:
-    env: dict[str, str] = {name: os.environ.get(name, "").strip() for name in _REQUIRED_ENV_VARS}
+    env: dict[str, str] = {
+        SUPABASE_URL_ENV: config.supabase_url.strip(),
+        SUPABASE_SERVICE_ROLE_KEY_ENV: config.supabase_service_role_key.strip(),
+    }
     missing = [name for name, value in env.items() if not value]
     if missing:
         missing_names = ", ".join(missing)

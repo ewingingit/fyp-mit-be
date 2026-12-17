@@ -1,7 +1,12 @@
-"""Shared contracts for the MIT prototype.
+"""Persistence and domain schemas for the MIT prototype.
 
-This module defines *shape* and *vocabulary*.  It contains no synthesis,
-DSP evaluation, per-attempt scoring, persistence, or router implementation.
+This module defines *shape* and *vocabulary* for database rows and domain
+models: the Pydantic models and their type aliases that represent persisted
+therapy data.  It contains no synthesis, DSP evaluation, per-attempt
+scoring, persistence, or router implementation.
+
+API-facing request/response contracts live in ``backend.app.models.dto``;
+this module is concerned only with what the database stores and returns.
 
 The pure :func:`aggregate_session_summary` helper is the single place where
 session-level summary scores are aggregated.  It reduces already-computed
@@ -16,7 +21,7 @@ from typing import Final, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
-from .constants import BPM
+from ..core.constants import BPM
 
 SyllableStress = Literal["low", "high"]
 PhaseNumber = Literal[1, 2, 3, 4, 5]
@@ -24,18 +29,14 @@ AttemptPhaseNumber = Literal[3, 4, 5]
 EvaluationStatus = Literal["pending", "processing", "completed", "failed"]
 SessionStatus = Literal["in_progress", "completed"]
 
+
 __all__ = [
     "AggregatedSummaryScores",
-    "AttemptMetadata",
     "AttemptPhaseNumber",
     "AttemptResult",
-    "ErrorDetail",
-    "ErrorResponse",
     "EvaluationStatus",
     "PhaseNumber",
     "Phrase",
-    "PhraseCreate",
-    "SessionCreate",
     "SessionStatus",
     "SessionSummary",
     "Syllable",
@@ -79,48 +80,6 @@ class Phrase(BaseModel):
 
         if self.syllable_count is None:
             self.syllable_count = len(self.syllables)
-        return self
-
-
-class PhraseCreate(BaseModel):
-    """Request body for ``POST /api/v1/phrases``.
-
-    ``question_prompt`` is optional; the backend supplies
-    ``backend.app.constants.DEFAULT_QUESTION_PROMPT`` when omitted or null.
-
-    ``baseline_f0_hz``, ``interval_semitones``, ``bpm``, and
-    ``custom_syllable_stress`` are optional MIT-pitch overrides (FR-02/FR-07.1).
-    """
-
-    text: str = Field(min_length=1)
-    question_prompt: str | None = None
-    baseline_f0_hz: float | None = Field(default=None, gt=0)
-    interval_semitones: int | None = None
-    bpm: int | None = None
-    custom_syllable_stress: list[bool] | None = None
-
-
-class SessionCreate(BaseModel):
-    """Request body for ``POST /api/v1/sessions``."""
-
-    phrase_id: str
-
-
-class AttemptMetadata(BaseModel):
-    """Non-file metadata submitted alongside a phase recording."""
-
-    phase_number: AttemptPhaseNumber
-    attempt_number: int = Field(gt=0)
-    tap_timestamps_ms: list[float]
-    active_start_ms: float = Field(ge=0)
-    active_end_ms: float = Field(ge=0)
-    recording_filename: str | None = None
-    recording_content_type: str | None = None
-
-    @model_validator(mode="after")
-    def check_active_window(self) -> AttemptMetadata:
-        if self.active_end_ms < self.active_start_ms:
-            raise ValueError("active_end_ms must be greater than or equal to active_start_ms")
         return self
 
 
@@ -168,19 +127,6 @@ class SessionSummary(TherapySession):
     """Session summary; optionally embeds phase attempts."""
 
     phase_results: list[AttemptResult] | None = None
-
-
-class ErrorDetail(BaseModel):
-    """Machine-readable error payload inside FastAPI ``detail``."""
-
-    code: str
-    message: str
-
-
-class ErrorResponse(BaseModel):
-    """Structured API error envelope."""
-
-    detail: ErrorDetail
 
 
 class AggregatedSummaryScores(BaseModel):

@@ -3,7 +3,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from backend.app.constants import F_HIGH_HZ, F_LOW_HZ
+from backend.app.core.constants import F_HIGH_HZ, F_LOW_HZ
 from backend.app.services.pitch import (
     F_HIGH_TARGET_SEMITONES,
     F_LOW_TARGET_SEMITONES,

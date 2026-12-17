@@ -4,7 +4,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from backend.app.contracts import AttemptResult, aggregate_session_summary
+from backend.app.models import AttemptResult, aggregate_session_summary
 from backend.app.services.scoring import (
     FALLBACK_MESSAGE,
     GREAT_MASTERY_MESSAGE,

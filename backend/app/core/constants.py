@@ -3,7 +3,7 @@
 These constants are contracts.  Do not rename or silently change them; other
 agents (therapy UI, synthesis, evaluation, persistence) depend on them.
 
-Canonical source requirements: ``new-REQUIREMENTS.md`` v2.0.0 + Agent 1 task.
+Canonical source requirements: `new-REQUIREMENTS.md` v2.0.0 + Agent 1 task.
 """
 
 from __future__ import annotations
@@ -21,15 +21,15 @@ BPM: Final = 55
 T_BEAT_MS: Final[float] = 1090.9
 """Reported milliseconds per beat for BPM = 55.
 
-The contract value is ``1090.9``.  Internally it is confirmed against
-``60000 / BPM``; the reported contract value is not rewritten.
+The contract value is `1090.9`.  Internally it is confirmed against
+`60000 / BPM`; the reported contract value is not rewritten.
 """
 
 T_BEAT_EXACT_MS: Final[float] = 60000.0 / BPM
-"""Unrounded milliseconds per beat derived from BPM (``60000 / 55``)."""
+"""Unrounded milliseconds per beat derived from BPM (`60000 / 55`)."""
 
 BEAT_TOLERANCE_MS: Final[float] = 250.0
-"""On-beat tolerance window in milliseconds (``±250 ms``)."""
+"""On-beat tolerance window in milliseconds."""
 
 # Confirm without changing the required reported value.
 if round(T_BEAT_EXACT_MS, 1) != T_BEAT_MS:
@@ -48,8 +48,7 @@ F_HIGH_HZ: Final[float] = 155.6
 F_HIGH_DERIVED_HZ: Final[float] = F_LOW_HZ * (2.0 ** (3.0 / 12.0))
 """Unrounded +3-semitone check for F_HIGH_HZ."""
 
-# Confirm +3 semitones within the rounding precision of the reported values;
-# the required contract values F_LOW_HZ=130.8 and F_HIGH_HZ=155.6 are unchanged.
+# Confirm +3 semitones within the rounding precision of the reported values;;
 if not math.isclose(F_HIGH_HZ, F_HIGH_DERIVED_HZ, abs_tol=0.1):
     raise RuntimeError("F_HIGH_HZ must equal F_LOW_HZ + 3 semitones within rounding tolerance")
 
@@ -112,60 +111,6 @@ REFERENCE_OBJECT_PATH_TEMPLATE: Final[str] = "{phrase_id}/ref_55bpm.wav"
 RECORDING_OBJECT_PATH_TEMPLATE: Final[str] = (
     "{session_id}/phase_{phase_number}_attempt_{n}.wav"
 )
-
-# ---------------------------------------------------------------------------
-# Musical pitch / MIDI
-# ---------------------------------------------------------------------------
-
-A4_MIDI: Final[int] = 69
-"""MIDI note number for A4 (reference pitch)."""
-
-A4_FREQUENCY_HZ: Final[float] = 440.0
-"""Concert A4 frequency used to convert Hz <-> MIDI note numbers."""
-
-DEFAULT_INTERVAL_SEMITONES: Final[int] = 3
-"""Default MIT musical interval (minor third, +3 semitones)."""
-
-PERFECT_FOURTH_SEMITONES: Final[int] = 5
-"""Alternate MIT musical interval (perfect fourth, +5 semitones)."""
-
-SUPPORTED_INTERVAL_SEMITONES: Final[tuple[int, ...]] = (3, 5)
-"""Supported stressed/unstressed pitch intervals in semitones."""
-
-
-def midi_note_from_f0(f0_hz: float) -> int:
-    """Return the nearest MIDI note number for ``f0_hz`` (A4 = 440 Hz = 69)."""
-
-    return round(A4_MIDI + 12.0 * math.log2(f0_hz / A4_FREQUENCY_HZ))
-
-
-def f0_from_semitones_above(base_f0_hz: float, semitones: int) -> float:
-    """Return the frequency ``semitones`` above ``base_f0_hz``."""
-
-    return base_f0_hz * (2.0 ** (semitones / 12.0))
-
-
-# ---------------------------------------------------------------------------
-# OpenUTAU synthesis workspace / project
-# ---------------------------------------------------------------------------
-
-USTX_TICKS_PER_QUARTER: Final[int] = 480
-"""OpenUTAU resolution: ticks per quarter note (always 480)."""
-
-USTX_VERSION: Final[str] = "0.6"
-"""USTX format version emitted by the project generator."""
-
-PROJECT_FILENAME_TEMPLATE: Final[str] = "phrase-{phrase_id}.ustx"
-"""Generated OpenUTAU project filename in the synthesis workspace."""
-
-AUDIO_IMPORT_FILENAME_TEMPLATE: Final[str] = "phrase-{phrase_id}.wav"
-"""Exported DiffSinger WAV filename expected in the audio import directory."""
-
-DEFAULT_PROJECT_DIR: Final[str] = "/media/projects"
-"""Default OpenUTAU project workspace (overridable via OPENUTAU_PROJECT_DIR)."""
-
-DEFAULT_AUDIO_IMPORT_DIR: Final[str] = "/media/audio/phrases"
-"""Default exported-WAV import directory (overridable via OPENUTAU_AUDIO_IMPORT_DIR)."""
 
 # ---------------------------------------------------------------------------
 # API defaults

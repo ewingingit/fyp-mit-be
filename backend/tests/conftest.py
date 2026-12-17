@@ -16,9 +16,11 @@ BACKEND_ROOT = Path(__file__).resolve().parents[2]
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
-from backend.app.constants import API_V1_PREFIX, T_BEAT_MS  # noqa: E402
+from backend.app.core.constants import API_V1_PREFIX, T_BEAT_MS  # noqa: E402
 from backend.app.routers import phrases as phrases_router_module  # noqa: E402
-from backend.app.services import synthesis_jobs as synthesis_jobs_module  # noqa: E402
+from backend.app.services import intoned_synthesis as intoned_synthesis_module  # noqa: E402
+from backend.app.services.tts_base import SyntheticTts, TtsUnavailableError  # noqa: E402
+from backend.app.services.syllable_stress import SyllableStressService, HeuristicSyllabificationBackend  # noqa: E402
 
 
 class FakePostgrestResponse:
@@ -27,9 +29,8 @@ class FakePostgrestResponse:
 
 
 class FakePhrasesQuery:
-    def __init__(self, client: "FakeSupabaseClient", table: str) -> None:
+    def __init__(self, client: "FakeSupabaseClient") -> None:
         self.client = client
-        self.table = table
         self.operation = "select"
         self.payload: Any = None
         self.filters: list[tuple[str, str, Any]] = []
@@ -73,24 +74,14 @@ class FakePhrasesQuery:
         return self
 
     def execute(self) -> FakePostgrestResponse:
-        rows = list(self.client._table(self.table))
         if self.operation == "insert":
             row = dict(self.payload or {})
-            row.setdefault("id", str(uuid4()))
-            row.setdefault("created_at", datetime.now(UTC).isoformat())
-            self.client._table(self.table).append(row)
+            row["id"] = str(uuid4())
+            row["created_at"] = datetime.now(UTC).isoformat()
+            self.client.store.append(row)
             return FakePostgrestResponse(row if self.single_flag else [row])
 
-        if self.operation == "update":
-            matches = [
-                row
-                for row in self.client._table(self.table)
-                if all(str(row.get(col)) == str(val) for _, col, val in self.filters)
-            ]
-            for row in matches:
-                row.update(self.payload or {})
-            return FakePostgrestResponse(matches if self.single_flag else matches)
-
+        rows = list(self.client.store)
         for operation, column, value in self.filters:
             if operation == "eq":
                 rows = [row for row in rows if str(row.get(column)) == str(value)]
@@ -133,14 +124,21 @@ class FakeStorage:
 
 class FakeSupabaseClient:
     def __init__(self) -> None:
-        self.tables: dict[str, list[dict]] = {}
+        self.store: list[dict] = []
         self.storage = FakeStorage()
 
-    def _table(self, table: str) -> list[dict]:
-        return self.tables.setdefault(table, [])
-
     def from_(self, table: str) -> FakePhrasesQuery:
-        return FakePhrasesQuery(self, table)
+        return FakePhrasesQuery(self)
+
+
+@pytest.fixture
+def synthetic_tts() -> SyntheticTts:
+    return SyntheticTts()
+
+
+@pytest.fixture
+def stress_service() -> SyllableStressService:
+    return SyllableStressService(backend=HeuristicSyllabificationBackend())
 
 
 @pytest.fixture
@@ -151,13 +149,9 @@ def app() -> FastAPI:
 
 
 @pytest.fixture
-def client(app: FastAPI, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> TestClient:
+def client(app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     fake_client = FakeSupabaseClient()
+    monkeypatch.setattr(phrases_router_module, "get_base_tts", lambda: SyntheticTts())
     monkeypatch.setattr(phrases_router_module, "get_supabase_client", lambda: fake_client)
-    monkeypatch.setattr(synthesis_jobs_module, "get_supabase_client", lambda: fake_client)
-    monkeypatch.setenv("OPENUTAU_SINGER", "test-voicebank")
-    monkeypatch.setenv("OPENUTAU_PHONEMIZER", "en")
-    monkeypatch.setenv("OPENUTAU_RENDERER", "DIFFSINGER")
-    monkeypatch.setenv("OPENUTAU_PROJECT_DIR", str(tmp_path / "projects"))
-    monkeypatch.setenv("OPENUTAU_AUDIO_IMPORT_DIR", str(tmp_path / "audio"))
+    monkeypatch.setattr(intoned_synthesis_module, "get_supabase_client", lambda: fake_client)
     return TestClient(app)

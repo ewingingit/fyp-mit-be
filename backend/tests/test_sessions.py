@@ -3,15 +3,15 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from backend.app.contracts import (
+from backend.app.main import app
+from backend.app.models import (
     AttemptResult,
     TherapySession,
     aggregate_session_summary,
 )
-from backend.app.routers.attempts import router, set_repository
+from backend.app.routers.attempts import set_repository
 from backend.app.services.scoring import evaluate_phase
 from backend.app.services.session_persistence import (
     InMemorySessionRepository,
@@ -229,27 +229,31 @@ def test_get_session_returns_session_per_phase_summary_unknown_and_failed_shape(
     session_row = repo.create_session("p")
     session_id = session_row.id
     repo.insert_attempt(attempt(session_id, 3, evaluation_status="failed").model_dump())
-    app = FastAPI()
-    app.include_router(router)
     set_repository(repo)
     client = TestClient(app)
 
     response = client.get(f"/api/v1/sessions/{session_id}")
     assert response.status_code == 200
     body = response.json()
-    assert body["id"] == session_id
-    assert body["current_phase"] in (1, 4)
-    assert "final_pronunciation_score" in body
-    assert "final_prosody_score" in body
-    assert "final_pitch_score" in body
-    assert "next_steps_comment" in body
-    assert body["phase_results"][0]["evaluation_status"] == "failed"
-    assert body["phase_results"][0]["pronunciation_score"] is None
-    assert body["phase_results"][0]["passed"] is False
+    assert body["code"] == 200
+    assert body["message"]
+    data = body["data"]
+    assert data["id"] == session_id
+    assert data["current_phase"] in (1, 4)
+    assert "final_pronunciation_score" in data
+    assert "final_prosody_score" in data
+    assert "final_pitch_score" in data
+    assert "next_steps_comment" in data
+    assert data["phase_results"][0]["evaluation_status"] == "failed"
+    assert data["phase_results"][0]["pronunciation_score"] is None
+    assert data["phase_results"][0]["passed"] is False
 
     missing = client.get(f"/api/v1/sessions/{session_id}x")
     assert missing.status_code == 404
-    assert missing.json()["detail"]["code"] == "SESSION_NOT_FOUND"
+    assert missing.json()["code"] == 404
+    assert missing.json()["message"].startswith("SESSION_NOT_FOUND")
+
     unknown_attempt = client.get(f"/api/v1/attempts/{session_id}x")
     assert unknown_attempt.status_code == 404
-    assert unknown_attempt.json()["detail"]["code"] == "ATTEMPT_NOT_FOUND"
+    assert unknown_attempt.json()["code"] == 404
+    assert unknown_attempt.json()["message"].startswith("ATTEMPT_NOT_FOUND")

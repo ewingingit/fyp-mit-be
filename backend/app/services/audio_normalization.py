@@ -24,7 +24,7 @@ from typing import Final
 
 import numpy as np
 
-from ..constants import (
+from ..core.constants import (
     AUDIO_CHANNELS,
     AUDIO_ENCODING,
     AUDIO_SAMPLE_RATE_HZ,

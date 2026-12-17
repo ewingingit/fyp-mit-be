@@ -1,18 +1,26 @@
-"""FastAPI phrase + synthesis-job endpoints for external DiffSinger synthesis.
+"""FastAPI phrase endpoints for dynamic intoned sentence creation (FR-PHR-01/02/03).
 
-Routes (mounted under shared API prefix ``/api/v1``):
+Routes (mounted under shared API prefix ``/api/v1`` by app integration):
 
-- ``POST /api/v1/phrases`` — validate text, build the structured synthesis
-  representation, generate an OpenUTAU USTX project, persist the phrase, and
-  create a synthesis job in ``awaiting_render`` state (FR-06/FR-08).  Returns a
-  :class:`~backend.app.services.synthesis_jobs.SynthesisJobResponse` rather than
-  a completed WAV.
-- ``GET /api/v1/phrases`` — list stored phrases.
-- ``GET /api/v1/phrases/{phrase_id}/reference-audio`` — stream registered audio.
-- ``GET /api/v1/synthesis-jobs`` — list synthesis jobs.
-- ``GET /api/v1/synthesis-jobs/{job_id}`` — current job status.
-- ``POST /api/v1/synthesis-jobs/{job_id}/import`` — import + validate + register
-  an exported DiffSinger WAV, completing the job (FR-07).
+- ``POST /api/v1/phrases`` â€” create + synthesize + cache an intoned phrase.
+- ``GET /api/v1/phrases`` â€” list available phrases.
+- ``GET /api/v1/phrases/{phrase_id}/reference-audio`` â€” FastAPI-mediated
+  retrieval of private generated audio; no permanent public/signed URL is
+  exposed.  ``phrase.reference_audio_path`` is a bucket-relative object path.
+
+Additive router registration snippet (``backend.app.main`` intentionally not
+modified by this agent)::
+
+    from app.constants import API_V1_PREFIX       # backend-root imports
+    from app.routers import phrases as phrases_router
+    app.include_router(phrases_router.router)     # router already has prefix
+
+    # Equivalent helper:
+    # phrases_router.register_phrases_router(app)
+
+If the app uses repository-style ``backend.app`` imports, substitute
+``from backend.app...``.  Do **not** also pass ``prefix=API_V1_PREFIX``;
+``router`` already includes ``/api/v1``.
 """
 
 from __future__ import annotations
@@ -20,45 +28,28 @@ from __future__ import annotations
 import json
 import math
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
-from fastapi import APIRouter, FastAPI, File, HTTPException, UploadFile, status
+from fastapi import APIRouter, FastAPI, HTTPException, status
 from fastapi.responses import StreamingResponse
 
-from ..constants import (
+from ..core.constants import (
     API_V1_PREFIX,
     AUDIO_MIME_TYPE,
-    BPM,
-    DEFAULT_INTERVAL_SEMITONES,
     DEFAULT_QUESTION_PROMPT,
-    F_LOW_HZ,
     REFERENCE_OBJECT_PATH_TEMPLATE,
-    SUPPORTED_INTERVAL_SEMITONES,
 )
-from ..contracts import Phrase, PhraseCreate, Syllable, SyllableStress
-from ..services.openutau_project import (
-    OpenUtauProjectError,
-    OpenUtauProjectGenerator,
-    audio_import_path_for,
-    load_voicebank_config,
-)
-from ..services.structured_phrase import (
-    StructuredPhraseError,
-    build_structured_phrase,
-)
-from ..services.synthesis_jobs import (
-    SynthesisJob,
-    SynthesisJobResponse,
-    _row_to_job,
-    create_job,
-    fail_job,
-    get_job,
-    import_wav_and_complete,
-    job_response,
+from ..db.schemas import Phrase, Syllable, SyllableStress
+from ..models.dto import PhraseCreate
+from ..services.intoned_synthesis import (
+    IntonedSynthesisService,
+    SynthesisDependencyError,
+    SynthesisError,
+    upload_intoned_audio,
 )
 from ..services.syllable_stress import SyllableStressService
-from ..services.wav_validation import SynthesisDependencyError, SynthesisError
+from ..services.tts_base import TtsUnavailableError, get_base_tts
 from ..supabase_client import get_supabase_client
 
 router = APIRouter(prefix=API_V1_PREFIX)
@@ -66,7 +57,7 @@ router = APIRouter(prefix=API_V1_PREFIX)
 _MAX_PHRASE_LENGTH: int = 200
 _MAX_QUESTION_PROMPT_LENGTH: int = 500
 _MAX_SYLLABLES: int = 32
-_BPM: int = BPM
+_BPM: Literal[55] = 55
 _SYNTHESIS_ERROR_STATUS: int = 500
 _SYNTHESIS_DEPENDENCY_STATUS: int = 503
 
@@ -243,7 +234,7 @@ def _insert_phrase(
     syllables: list[dict],
     onsets: list[float],
     f0s: list[float],
-    object_path: str | None,
+    object_path: str,
     phrase_id: str | None = None,
     created_at: str | None = None,
 ) -> dict:
@@ -303,14 +294,6 @@ def _remove_phrase_record(phrase_id: str) -> None:
         pass
 
 
-def _remove_job_record(job_id: str) -> None:
-    try:
-        client = get_supabase_client()
-        client.from_("synthesis_jobs").delete().eq("id", job_id).execute()
-    except Exception:  # noqa: BLE001,S110 - cleanup must not mask original failure
-        pass
-
-
 def _get_stored_phrase(phrase_id: str) -> Phrase | None:
     client = get_supabase_client()
     response = client.from_("phrases").select(_PHRASE_SELECT_COLUMNS).eq("id", phrase_id).maybe_single().execute()
@@ -329,104 +312,109 @@ def _cleanup_partial_phrase(phrase_id: str, *, db_row_may_exist: bool) -> None:
 # ---------------------------------------------------------------------------
 
 
-@router.post("/phrases", status_code=status.HTTP_202_ACCEPTED)
-async def create_phrase_endpoint(body: PhraseCreate) -> SynthesisJobResponse:
-    """Create a phrase, generate its OpenUTAU project, and return a synthesis job."""
+@router.post("/phrases", status_code=status.HTTP_201_CREATED)
+async def create_phrase_endpoint(body: PhraseCreate) -> Phrase:
+    """Create, render, upload, cache, and return one intoned phrase."""
 
     text = _validate_phrase_text(body.text)
     question_prompt = _validate_question_prompt(body.question_prompt)
-
-    baseline_f0_hz = body.baseline_f0_hz if body.baseline_f0_hz is not None else F_LOW_HZ
-    interval = (
-        body.interval_semitones if body.interval_semitones is not None else DEFAULT_INTERVAL_SEMITONES
-    )
-    if interval not in SUPPORTED_INTERVAL_SEMITONES:
-        raise _invalid_phrase(
-            f"Unsupported interval {interval}; expected one of {SUPPORTED_INTERVAL_SEMITONES}."
-        )
-    if body.bpm is not None and body.bpm != _BPM:
-        raise _invalid_phrase(f"Prototype reference tempo is fixed at {_BPM} BPM.")
-
-    config = load_voicebank_config()
-    if not config.configured:
-        raise _error(
-            _SYNTHESIS_DEPENDENCY_STATUS,
-            "SYNTHESIS_UNAVAILABLE",
-            "No DiffSinger voicebank is configured; set OPENUTAU_SINGER.",
-        )
-
-    try:
-        structured = build_structured_phrase(
-            text,
-            baseline_f0_hz=baseline_f0_hz,
-            interval_semitones=interval,
-            bpm=_BPM,
-            voicebank_id=config.singer,
-            stress_service=SyllableStressService(),
-            custom_syllable_stress=body.custom_syllable_stress,
-        )
-    except StructuredPhraseError as exc:
-        raise _invalid_phrase(str(exc)) from exc
-
     phrase_id = str(uuid4())
+    object_path = REFERENCE_OBJECT_PATH_TEMPLATE.format(phrase_id=phrase_id)
+
     try:
-        project_path = OpenUtauProjectGenerator(config).write(structured, phrase_id)
-    except OpenUtauProjectError as exc:
+        synthesis_service = IntonedSynthesisService(
+            tts=get_base_tts(),
+            stress_service=SyllableStressService(),
+        )
+        audio = synthesis_service.synthesize(text, phrase_id)
+    except TtsUnavailableError as exc:
         raise _error(
             _SYNTHESIS_DEPENDENCY_STATUS,
             "SYNTHESIS_UNAVAILABLE",
-            "OpenUTAU project generation failed.",
+            "Local TTS or a required synthesis dependency is not configured.",
+        ) from exc
+    except SynthesisDependencyError as exc:
+        raise _error(
+            _SYNTHESIS_DEPENDENCY_STATUS,
+            "SYNTHESIS_UNAVAILABLE",
+            "Local TTS, Praat, alignment, or another synthesis dependency is unavailable.",
+        ) from exc
+    except SynthesisError as exc:
+        raise _error(
+            _SYNTHESIS_ERROR_STATUS,
+            "SYNTHESIS_FAILED",
+            "Intoned audio synthesis failed; no phrase was marked ready.",
         ) from exc
     except Exception as exc:
         raise _error(
             _SYNTHESIS_ERROR_STATUS,
             "SYNTHESIS_FAILED",
-            "OpenUTAU project generation failed.",
+            "Intoned audio synthesis failed; no phrase was marked ready.",
+        ) from exc
+
+    # Synthesis produces no phrase row/object yet.  Any upload error cleans up
+    # any partial object; no phrase row can claim ready audio on upload failure.
+    try:
+        uploaded_path = upload_intoned_audio(phrase_id, audio.wav_bytes)
+        if uploaded_path != object_path:
+            raise RuntimeError("Upload returned an unexpected object path.")
+    except Exception as exc:
+        _remove_storage_object(phrase_id)
+        raise _error(
+            _SYNTHESIS_ERROR_STATUS,
+            "STORAGE_UPLOAD_FAILED",
+            "Generated reference audio upload failed; no ready phrase was created.",
         ) from exc
 
     syllables = [
         {
-            "text": syllable.text,
-            "stress": "high" if syllable.stressed else "low",
-            "onset_ms": syllable.onset_ms,
+            "text": segment.text,
+            "stress": segment.stress,
+            "onset_ms": float(segment.onset_ms),
         }
-        for syllable in structured.syllables
+        for segment in audio.plan.syllables
     ]
-    onsets = [syllable.onset_ms for syllable in structured.syllables]
-    f0s = [syllable.f0_hz for syllable in structured.syllables]
-    n = len(syllables)
-    if not (n == len(onsets) == len(f0s)) or n == 0:
-        raise _error(_SYNTHESIS_ERROR_STATUS, "SYNTHESIS_FAILED", "Syllable metadata counts did not match.")
+    syllable_onsets_ms = [float(value) for value in audio.syllable_onsets_ms]
+    reference_f0_hz = [float(value) for value in audio.reference_f0_hz]
 
+    n = len(syllables)
+    if not (n == len(syllable_onsets_ms) == len(reference_f0_hz)):
+        _remove_storage_object(phrase_id)
+        raise _error(_SYNTHESIS_ERROR_STATUS, "SYNTHESIS_FAILED", "Syllable metadata counts did not match.")
+    if n == 0:
+        _remove_storage_object(phrase_id)
+        raise _error(_SYNTHESIS_ERROR_STATUS, "SYNTHESIS_FAILED", "No syllables were rendered.")
+
+    created_at = datetime.now(UTC).isoformat()
     try:
-        _insert_phrase(
+        inserted = _insert_phrase(
             text=text,
             question_prompt=question_prompt,
             syllables=syllables,
-            onsets=onsets,
-            f0s=f0s,
-            object_path=None,
+            onsets=syllable_onsets_ms,
+            f0s=reference_f0_hz,
+            object_path=object_path,
             phrase_id=phrase_id,
-            created_at=datetime.now(UTC).isoformat(),
+            created_at=created_at,
         )
-    except Exception as exc:
-        raise _error(
-            _SYNTHESIS_ERROR_STATUS,
-            "DATABASE_INSERT_FAILED",
-            "Generated phrase persistence failed.",
-        ) from exc
-
-    try:
-        job = create_job(phrase_id, status="awaiting_render", project_path=str(project_path))
+        merged = {**inserted, "reference_audio_path": object_path}
+        phrase = _row_to_phrase(merged)
+        if not phrase.id:
+            raise RuntimeError("Database returned no phrase id.")
+        if phrase.reference_audio_path != object_path:
+            raise RuntimeError("Database returned a mismatched reference audio path.")
+        if len(phrase.syllables) != n:
+            raise RuntimeError("Database returned mismatched syllables.")
+        if len(phrase.syllable_onsets_ms) != n or len(phrase.reference_f0_hz) != n:
+            raise RuntimeError("Database returned mismatched metadata.")
+        return phrase
     except Exception as exc:
         _cleanup_partial_phrase(phrase_id, db_row_may_exist=True)
         raise _error(
             _SYNTHESIS_ERROR_STATUS,
-            "SYNTHESIS_FAILED",
-            "Synthesis job creation failed; phrase was rolled back.",
+            "DATABASE_INSERT_FAILED",
+            "Generated phrase persistence failed; partial uploads were cleaned up.",
         ) from exc
-
-    return job_response(job)
 
 
 @router.get("/phrases")
@@ -469,69 +457,11 @@ async def get_reference_audio_endpoint(phrase_id: str) -> StreamingResponse:
     )
 
 
-@router.get("/synthesis-jobs")
-async def list_synthesis_jobs_endpoint() -> list[SynthesisJob]:
-    client = get_supabase_client()
-    response = client.from_("synthesis_jobs").select("*").order("created_at", desc=False).execute()
-    rows = _as_rows(response.data)
-    return [_row_to_job(row) for row in rows]
-
-
-@router.get("/synthesis-jobs/{job_id}")
-async def get_synthesis_job_endpoint(job_id: str) -> SynthesisJobResponse:
-    job = get_job(job_id)
-    if job is None:
-        raise _error(404, "JOB_NOT_FOUND", "No synthesis job exists for the supplied job_id.")
-    return job_response(job, include_audio=(job.status == "completed"))
-
-
-@router.post("/synthesis-jobs/{job_id}/import")
-async def import_synthesis_job_endpoint(
-    job_id: str,
-    file: UploadFile | None = File(default=None),
-) -> SynthesisJobResponse:
-    """Import an exported DiffSinger WAV, validate it, and complete the job."""
-
-    job = get_job(job_id)
-    if job is None:
-        raise _error(404, "JOB_NOT_FOUND", "No synthesis job exists for the supplied job_id.")
-
-    wav_bytes: bytes | None = None
-    wav_path = audio_import_path_for(job.phrase_id)
-    if file is not None:
-        wav_bytes = await file.read()
-    else:
-        if not wav_path.is_file():
-            raise _error(
-                404,
-                "WAV_NOT_FOUND",
-                "No exported WAV was found; upload one or place it at the configured import path.",
-            )
-
-    try:
-        return import_wav_and_complete(
-            job_id,
-            wav_bytes=wav_bytes,
-            wav_path=None if wav_bytes else wav_path,
-        )
-    except KeyError:
-        raise _error(404, "JOB_NOT_FOUND", "No synthesis job exists for the supplied job_id.")
-    except SynthesisError as exc:
-        try:
-            fail_job(job_id, "WAV_INVALID", str(exc))
-        except Exception:  # noqa: BLE001,S110 - best-effort failure marking
-            pass
-        raise _error(422, "WAV_INVALID", str(exc)) from exc
-
-
 __all__ = [
-    "SynthesisJob",
-    "SynthesisJobResponse",
-    "create_job",
-    "fail_job",
-    "get_job",
-    "import_wav_and_complete",
-    "job_response",
+    "IntonedSynthesisService",
+    "SynthesisDependencyError",
+    "SynthesisError",
     "register_phrases_router",
     "router",
 ]
+

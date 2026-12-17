@@ -25,13 +25,13 @@ from datetime import UTC, datetime
 from typing import Any, Final, Protocol, cast
 from uuid import uuid4
 
-from ..constants import (
+from ..core.constants import (
     AUDIO_MIME_TYPE,
     PHRASES_BUCKET,
     RECORDINGS_BUCKET,
     recording_object_path,
 )
-from ..contracts import (
+from ..models import (
     AttemptResult,
     EvaluationStatus,
     SessionStatus,

@@ -1,6 +1,0 @@
-$kind: http-request
-url: "{{base_url}}/api/v1/phrases"
-method: GET
-headers:
-  Content-Type: application/json
-order: 1000

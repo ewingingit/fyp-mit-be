@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from backend.app.constants import F_HIGH_HZ, F_LOW_HZ, T_BEAT_MS
+from backend.app.core.constants import F_HIGH_HZ, F_LOW_HZ, T_BEAT_MS
 from backend.app.services.syllable_stress import (
     CmuDictSyllabificationBackend,
     G2pEnSyllabificationBackend,

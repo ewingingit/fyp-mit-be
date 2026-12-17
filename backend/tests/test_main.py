@@ -33,4 +33,8 @@ def test_health_liveness_route() -> None:
     response = client.get("/health")
 
     assert response.status_code == 200, response.text
-    assert response.json() == {"status": "ok"}
+    assert response.json() == {
+        "code": 200,
+        "message": "Service is healthy.",
+        "data": {"status": "ok"},
+    }

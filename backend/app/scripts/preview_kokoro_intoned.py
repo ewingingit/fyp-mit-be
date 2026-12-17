@@ -1,0 +1,90 @@
+"""Manual Kokoro intoned-synthesis preview (writes WAVs, does nothing else).
+
+Renders the FR-PHR-03 intoned reference audio for a handful of phrases so the
+55 BPM two-note pitch contour can be auditioned locally.  The script only writes
+WAV files into a temporary output directory: it never uploads to Supabase,
+never inserts database rows, and never writes into the repository.
+
+Real Kokoro inference is required, so this is a manual developer tool and not
+part of the pytest suite.  Run from the repository root::
+
+    python -m backend.app.scripts.preview_kokoro_intoned --text "I want water"
+
+or from ``backend/``::
+
+    python -m app.scripts.preview_kokoro_intoned
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import tempfile
+from pathlib import Path
+
+from ..services.intoned_synthesis import IntonedSynthesisService
+from ..services.syllable_stress import SyllableStressService
+from ..services.tts_base import KokoroTts
+
+DEFAULT_TEXTS: tuple[str, ...] = ("I want water", "Sleepy", "I want some water")
+PREVIEW_PHRASE_ID: str = "00000000-0000-4000-8000-000000000000"
+
+
+def _sanitize_filename(text: str) -> str:
+    """Convert phrase text into a filesystem-safe lowercase slug."""
+
+    slug = re.sub(r"[^a-z0-9]+", "_", text.strip().lower()).strip("_")
+    return slug or "phrase"
+
+
+def _parse_args(argv: list[str] | None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Render Kokoro intoned preview WAVs into a temporary directory.",
+    )
+    parser.add_argument(
+        "--text",
+        action="append",
+        metavar="TEXT",
+        help=(
+            "Phrase to render (repeatable). Defaults to: "
+            + ", ".join(repr(text) for text in DEFAULT_TEXTS)
+        ),
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=Path(tempfile.gettempdir()) / "mit-kokoro-preview",
+        help="Directory for the preview WAV files (default: %(default)s).",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_args(argv)
+    texts = list(args.text) if args.text else list(DEFAULT_TEXTS)
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    service = IntonedSynthesisService(
+        tts=KokoroTts(),
+        stress_service=SyllableStressService(),
+    )
+
+    for index, text in enumerate(texts):
+        audio = service.synthesize(text, PREVIEW_PHRASE_ID)
+        output_path = output_dir / f"{index:02d}_{_sanitize_filename(text)}.wav"
+        output_path.write_bytes(audio.wav_bytes)
+
+        syllables = [segment.text for segment in audio.plan.syllables]
+        print(f"text: {text}")
+        print(f"  syllables: {syllables} ({len(syllables)})")
+        print(f"  syllable_onsets_ms: {audio.syllable_onsets_ms}")
+        print(f"  reference_f0_hz: {audio.reference_f0_hz}")
+        print(f"  duration_seconds: {audio.duration_seconds:.3f}")
+        print(f"  output: {output_path}")
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

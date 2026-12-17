@@ -3,8 +3,8 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from backend.app.constants import AUDIO_SAMPLE_RATE_HZ, F_HIGH_HZ, F_LOW_HZ, T_BEAT_MS
-from backend.app.services.audio_utils import decode_wav_bytes, encode_wav_bytes
+from backend.app.services.audio_utils import decode_wav_bytes
+from backend.app.services.intoned_synthesis import IntonedSynthesisService
 from backend.app.services.pronunciation import (
     PRONUNCIATION_DISTANCE_CEILING,
     SyllableWindow,
@@ -19,30 +19,19 @@ from backend.app.services.syllable_stress import (
     HeuristicSyllabificationBackend,
     SyllableStressService,
 )
-SR = AUDIO_SAMPLE_RATE_HZ
+from backend.app.services.tts_base import SyntheticTts
 
-
-def _make_reference(text: str = "I want water"):
-    plan = SyllableStressService(backend=HeuristicSyllabificationBackend()).plan(text)
-    n = len(plan.syllables)
-    onsets = [round(i * T_BEAT_MS, 1) for i in range(n)]
-    f0s = [F_HIGH_HZ if s.stress == "high" else F_LOW_HZ for s in plan.syllables]
-    beat_samples = round(T_BEAT_MS / 1000.0 * SR)
-    samples = np.zeros(beat_samples * n, dtype=np.float64)
-    voiced = round(beat_samples * 0.6)
-    for i, f0 in enumerate(f0s):
-        t = np.arange(voiced, dtype=np.float64) / SR
-        env = np.sin(np.pi * np.arange(voiced) / max(1, voiced - 1)) ** 2
-        tone = 0.3 * np.sin(2.0 * np.pi * f0 * t) + 0.05 * np.sin(2.0 * np.pi * 2.0 * f0 * t)
-        samples[i * beat_samples : i * beat_samples + voiced] = tone * env
-    wav_bytes = encode_wav_bytes(samples, SR)
-    return wav_bytes, onsets, f0s
+SR = 16_000
 
 
 def rendered_reference() -> tuple[np.ndarray, list[float], int]:
-    wav_bytes, onsets, _f0s = _make_reference()
-    samples, sample_rate = decode_wav_bytes(wav_bytes)
-    return samples, onsets, sample_rate
+    service = IntonedSynthesisService(
+        tts=SyntheticTts(),
+        stress_service=SyllableStressService(backend=HeuristicSyllabificationBackend()),
+    )
+    rendered = service.synthesize("I want water", "pronunciation-test")
+    samples, sample_rate = decode_wav_bytes(rendered.wav_bytes)
+    return samples, rendered.syllable_onsets_ms, sample_rate
 
 
 def test_mfcc_13_plus_delta_self_consistency_short_empty_and_robustness() -> None:
