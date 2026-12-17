@@ -12,8 +12,8 @@ from backend.app.models import (
     aggregate_session_summary,
 )
 from backend.app.routers.attempts import set_repository
-from backend.app.services.scoring import evaluate_phase
-from backend.app.services.session_persistence import (
+from backend.app.services.scoring.scoring import evaluate_phase
+from backend.app.services.session_persistence.session_persistence import (
     InMemorySessionRepository,
     derive_session_update,
     refresh_session_summary,

@@ -25,21 +25,21 @@ from datetime import UTC, datetime
 from typing import Any, Final, Protocol, cast
 from uuid import uuid4
 
-from ..core.constants import (
+from ...core.constants import (
     AUDIO_MIME_TYPE,
     PHRASES_BUCKET,
     RECORDINGS_BUCKET,
     recording_object_path,
 )
-from ..models import (
+from ...models import (
     AttemptResult,
     EvaluationStatus,
     SessionStatus,
     TherapySession,
     aggregate_session_summary,
 )
-from ..supabase_client import get_supabase_client
-from .scoring import next_steps
+from ...supabase_client import get_supabase_client
+from ..scoring.scoring import next_steps
 
 ATTEMPT_TABLE: Final[str] = "phase_attempts"
 SESSION_TABLE: Final[str] = "therapy_sessions"
@@ -171,7 +171,7 @@ def session_can_advance_from_attempts(
 ) -> bool:
     """Compatibility re-export of shared pure scoring gate."""
 
-    from .scoring import session_can_advance
+    from ..scoring.scoring import session_can_advance
 
     return session_can_advance(phase_number, attempts)
 

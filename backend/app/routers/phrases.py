@@ -42,14 +42,14 @@ from ..core.constants import (
 )
 from ..db.schemas import Phrase, Syllable, SyllableStress
 from ..models.dto import PhraseCreate
-from ..services.intoned_synthesis import (
+from ..services.intoned_synthesis.intoned_synthesis import (
     IntonedSynthesisService,
     SynthesisDependencyError,
     SynthesisError,
     upload_intoned_audio,
 )
-from ..services.syllable_stress import SyllableStressService
-from ..services.tts_base import TtsUnavailableError, get_base_tts
+from ..services.create_sentence.syllable_stress import SyllableStressService
+from ..services.tts_base.tts_base import TtsUnavailableError, get_base_tts
 from ..supabase_client import get_supabase_client
 
 router = APIRouter(prefix=API_V1_PREFIX)

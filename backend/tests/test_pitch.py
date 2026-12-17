@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from backend.app.core.constants import F_HIGH_HZ, F_LOW_HZ
-from backend.app.services.pitch import (
+from backend.app.services.f0_calibration.pitch import (
     F_HIGH_TARGET_SEMITONES,
     F_LOW_TARGET_SEMITONES,
     OCTAVE_FOLDING_ENABLED,
@@ -16,7 +16,7 @@ from backend.app.services.pitch import (
     pitch_calibration,
     pitch_distance_for_syllable,
 )
-from backend.app.services.scoring import evaluate_phase
+from backend.app.services.scoring.scoring import evaluate_phase
 
 SR = 16_000
 

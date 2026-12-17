@@ -22,7 +22,7 @@ from typing import Final
 import librosa
 import numpy as np
 
-from .dtw_alignment import DtwResult, WarpingPath, run_dtw
+from ..dtw_alignment.dtw_alignment import DtwResult, WarpingPath, run_dtw
 
 SAMPLE_RATE_HZ: Final[int] = 16_000
 N_MFCC: Final[int] = 13

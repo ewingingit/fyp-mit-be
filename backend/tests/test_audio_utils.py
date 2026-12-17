@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from backend.app.services.audio_utils import resample_to_sample_rate
+from backend.app.services.create_sentence.audio_utils import resample_to_sample_rate
 
 SOURCE_RATE = 24_000
 TARGET_RATE = 16_000

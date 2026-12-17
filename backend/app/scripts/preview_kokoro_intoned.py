@@ -22,9 +22,9 @@ import re
 import tempfile
 from pathlib import Path
 
-from ..services.intoned_synthesis import IntonedSynthesisService
-from ..services.syllable_stress import SyllableStressService
-from ..services.tts_base import KokoroTts
+from ..services.intoned_synthesis.intoned_synthesis import IntonedSynthesisService
+from ..services.create_sentence.syllable_stress import SyllableStressService
+from ..services.tts_base.tts_base import KokoroTts
 
 DEFAULT_TEXTS: tuple[str, ...] = ("I want water", "Sleepy", "I want some water")
 PREVIEW_PHRASE_ID: str = "00000000-0000-4000-8000-000000000000"

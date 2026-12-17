@@ -32,15 +32,15 @@ from dotenv import load_dotenv
 from ..core.constants import (
     REFERENCE_OBJECT_PATH_TEMPLATE,
 )
-from ..services.intoned_synthesis import (
+from ..services.intoned_synthesis.intoned_synthesis import (
     IntonedPhraseAudio,
     IntonedSynthesisService,
     SynthesisDependencyError,
     SynthesisError,
     upload_intoned_audio,
 )
-from ..services.syllable_stress import SyllableStressService
-from ..services.tts_base import TtsUnavailableError, get_base_tts
+from ..services.create_sentence.syllable_stress import SyllableStressService
+from ..services.tts_base.tts_base import TtsUnavailableError, get_base_tts
 from ..supabase_client import get_supabase_client
 
 load_dotenv(Path(__file__).resolve().parents[2] / ".env")

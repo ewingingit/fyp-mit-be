@@ -6,24 +6,24 @@ import numpy as np
 import pytest
 
 from backend.app.core.constants import T_BEAT_MS
-from backend.app.services.audio_normalization import (
+from backend.app.services.audio_normalization.audio_normalization import (
     normalize_audio,
     read_normalized_wav,
 )
-from backend.app.services.audio_utils import decode_wav_bytes
-from backend.app.services.evaluation import (
+from backend.app.services.create_sentence.audio_utils import decode_wav_bytes
+from backend.app.services.evaluation.evaluation import (
     EvaluationError,
     EvaluationScores,
     PhraseReferenceMetadata,
     evaluate_recorded_attempt,
     has_speech_activity,
 )
-from backend.app.services.intoned_synthesis import IntonedSynthesisService
-from backend.app.services.syllable_stress import (
+from backend.app.services.intoned_synthesis.intoned_synthesis import IntonedSynthesisService
+from backend.app.services.create_sentence.syllable_stress import (
     HeuristicSyllabificationBackend,
     SyllableStressService,
 )
-from backend.app.services.tts_base import SyntheticTts
+from backend.app.services.tts_base.tts_base import SyntheticTts
 
 SR = 16_000
 
@@ -192,7 +192,7 @@ def test_file_pipeline_real_ffmpeg_trim_phase3_4_lead_in_post_buffer_and_phase5(
     temp = tmp_path
     reference, _metadata = rendered_reference()
     source = temp / "source.wav"
-    from backend.app.services.audio_utils import encode_wav_bytes
+    from backend.app.services.create_sentence.audio_utils import encode_wav_bytes
 
     # Content is not asserted phonetic accuracy here; this verifies trim output
     # schedule mechanics. Use rendered reference as active content.

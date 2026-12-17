@@ -33,7 +33,7 @@ from typing import Any
 
 import numpy as np
 
-from ..core.constants import (
+from ...core.constants import (
     AUDIO_CHANNELS,
     AUDIO_MIME_TYPE,
     AUDIO_SAMPLE_RATE_HZ,
@@ -45,16 +45,16 @@ from ..core.constants import (
     REFERENCE_OBJECT_PATH_TEMPLATE,
     T_BEAT_MS,
 )
-from ..models import Phrase, Syllable
-from ..supabase_client import get_supabase_client
-from .audio_utils import encode_wav_bytes, resample_to_sample_rate
-from .syllable_stress import (
+from ...models import Phrase, Syllable
+from ...supabase_client import get_supabase_client
+from ..create_sentence.audio_utils import encode_wav_bytes, resample_to_sample_rate
+from ..create_sentence.syllable_stress import (
     SyllablePlan,
     SyllableStressService,
     f0_for_stress,
     syllable_onsets_ms,
 )
-from .tts_base import BaseTts, SynthesizedSpeech, TtsUnavailableError
+from ..tts_base.tts_base import BaseTts, SynthesizedSpeech, TtsUnavailableError
 
 _SYNTHESIS_SAMPLE_RATE_HZ: int = AUDIO_SAMPLE_RATE_HZ
 _F0_TOLERANCE_HZ: float = 5.0

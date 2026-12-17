@@ -3,9 +3,9 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from backend.app.services.audio_utils import decode_wav_bytes
-from backend.app.services.intoned_synthesis import IntonedSynthesisService
-from backend.app.services.pronunciation import (
+from backend.app.services.create_sentence.audio_utils import decode_wav_bytes
+from backend.app.services.intoned_synthesis.intoned_synthesis import IntonedSynthesisService
+from backend.app.services.pronunciation.pronunciation import (
     PRONUNCIATION_DISTANCE_CEILING,
     SyllableWindow,
     evaluate_pronunciation_mfcc_dtw,
@@ -15,11 +15,11 @@ from backend.app.services.pronunciation import (
     pronunciation_distance,
     should_use_repeated_reference,
 )
-from backend.app.services.syllable_stress import (
+from backend.app.services.create_sentence.syllable_stress import (
     HeuristicSyllabificationBackend,
     SyllableStressService,
 )
-from backend.app.services.tts_base import SyntheticTts
+from backend.app.services.tts_base.tts_base import SyntheticTts
 
 SR = 16_000
 
@@ -123,7 +123,7 @@ def test_pronunciation_distance_excludes_silence_and_outside_frames() -> None:
 
 
 def test_reference_user_orientation_and_reverse_librosa_conversion() -> None:
-    from backend.app.services.dtw_alignment import reverse_librosa_warping_path
+    from backend.app.services.dtw_alignment.dtw_alignment import reverse_librosa_warping_path
 
     reversed_wp = np.asarray([[2, 3], [1, 1], [0, 0]])
     assert reverse_librosa_warping_path(reversed_wp) == [(0, 0), (1, 1), (2, 3)]

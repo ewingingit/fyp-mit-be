@@ -3,7 +3,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from backend.app.services.prosody import (
+from backend.app.services.prosody.prosody import (
     diagonal_variance,
     evaluate_prosody,
     prosody_calibration,

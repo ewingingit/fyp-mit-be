@@ -18,9 +18,9 @@ if str(BACKEND_ROOT) not in sys.path:
 
 from backend.app.core.constants import API_V1_PREFIX, T_BEAT_MS  # noqa: E402
 from backend.app.routers import phrases as phrases_router_module  # noqa: E402
-from backend.app.services import intoned_synthesis as intoned_synthesis_module  # noqa: E402
-from backend.app.services.tts_base import SyntheticTts, TtsUnavailableError  # noqa: E402
-from backend.app.services.syllable_stress import SyllableStressService, HeuristicSyllabificationBackend  # noqa: E402
+from backend.app.services.intoned_synthesis import intoned_synthesis as intoned_synthesis_module  # noqa: E402
+from backend.app.services.tts_base.tts_base import SyntheticTts, TtsUnavailableError  # noqa: E402
+from backend.app.services.create_sentence.syllable_stress import SyllableStressService, HeuristicSyllabificationBackend  # noqa: E402
 
 
 class FakePostgrestResponse:

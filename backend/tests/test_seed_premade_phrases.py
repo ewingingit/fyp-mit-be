@@ -6,12 +6,12 @@ import pytest
 
 import backend.app.scripts.seed_premade_phrases as seed_module
 from backend.app.core.constants import REFERENCE_OBJECT_PATH_TEMPLATE, T_BEAT_MS
-from backend.app.services.intoned_synthesis import (
+from backend.app.services.intoned_synthesis.intoned_synthesis import (
     IntonedPhraseAudio,
     SynthesisDependencyError,
     SynthesisError,
 )
-from backend.app.services.syllable_stress import SyllablePlan, SyllableSegment
+from backend.app.services.create_sentence.syllable_stress import SyllablePlan, SyllableSegment
 
 
 def test_required_seed_phrases_match_contract() -> None:

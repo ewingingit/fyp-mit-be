@@ -31,15 +31,15 @@ from typing import Final
 import librosa
 import numpy as np
 
-from ..constants import F_HIGH_HZ, F_LOW_HZ
-from .dtw_alignment import run_dtw
-from .pronunciation import (
+from ...core.constants import F_HIGH_HZ, F_LOW_HZ
+from ..dtw_alignment.dtw_alignment import run_dtw
+from ..pronunciation.pronunciation import (
     HOP_LENGTH_SAMPLES,
     SAMPLE_RATE_HZ,
     SyllableMapping,
     SyllableWindow,
 )
-from .scoring import clamp_score
+from ..scoring.scoring import clamp_score
 
 PITCH_PHASES: Final[tuple[int, int]] = (3, 4)
 PITCH_FMIN_HZ: Final[float] = 60.0

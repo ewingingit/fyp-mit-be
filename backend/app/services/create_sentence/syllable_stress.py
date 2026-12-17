@@ -22,7 +22,7 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Literal, Protocol, runtime_checkable
 
-from ..constants import F_HIGH_HZ, F_LOW_HZ, T_BEAT_MS
+from ...core.constants import F_HIGH_HZ, F_LOW_HZ, T_BEAT_MS
 
 SyllableStress = Literal["low", "high"]
 

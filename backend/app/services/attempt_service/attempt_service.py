@@ -26,9 +26,9 @@ from typing import Any, Final
 from fastapi import HTTPException, UploadFile, status
 from pydantic import ValidationError
 
-from ..core.constants import recording_object_path
-from ..models import AttemptMetadata
-from .audio_normalization import (
+from ...core.constants import recording_object_path
+from ...models import AttemptMetadata
+from ..audio_normalization.audio_normalization import (
     MIN_ACTIVE_DURATION_MS,
     MIN_TOTAL_DURATION_MS,
     AudioNormalizationError,
@@ -36,13 +36,13 @@ from .audio_normalization import (
     resolve_trim_window,
     safe_upload_size,
 )
-from .evaluation import (
+from ..evaluation.evaluation import (
     EvaluationError,
     evaluate_phase_scores,
     run_attempt_evaluation,
 )
-from .scoring import clamp_score
-from .session_persistence import (
+from ..scoring.scoring import clamp_score
+from ..session_persistence.session_persistence import (
     SessionRepository,
     SessionRepositoryError,
     SessionRepositoryUnavailable,
@@ -488,7 +488,7 @@ def _reference_metadata_for_evaluation(phrase: Mapping[str, Any]) -> dict[str, A
 
 
 def _evaluation_reference_metadata(metadata: Mapping[str, Any]) -> Any:
-    from .evaluation import PhraseReferenceMetadata
+    from ..evaluation.evaluation import PhraseReferenceMetadata
 
     return PhraseReferenceMetadata(
         reference_audio_path=str(metadata["reference_audio_path"]),

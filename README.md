@@ -168,6 +168,52 @@ There are no synthesis-jobs endpoints; phrase creation is synchronous (create + 
 - **Attempts** (Phases 3-5): submit a recording (multipart `recording` + JSON `metadata`: `phase_number`, `attempt_number`, `tap_timestamps_ms`, trim window). The recording is validated (decode, duration, trim) and normalized to 16 kHz mono 16-bit PCM. Scoring runs in the background: ffmpeg/librosa/scipy DSP - pronunciation (MFCC + DTW alignment over reference-active syllable windows), prosody (DTW warping-path deviation), pitch (per-syllable F0 via pyin vs. the reference contour; Phases 3/4 only). Phase gates (pronunciation/prosody >= 80 for Phases 3-5; pitch >= 60 for Phases 3/4; Phase 5 pitch exempt). Failed evaluations are stored as `evaluation_status='failed'` with an error code/message; scores are never invented.
 - **Override** only changes `passed` + `overridden`; it never changes measured DSP scores.
 
+## Tuning the generated sentence (intoned reference audio)
+
+The "sentence generated" is the intoned 55 BPM reference WAV produced for each phrase. It is synthesized synchronously when you call `POST /api/v1/phrases`. Adjust the files, functions, variables, and constants below to change what that sentence sounds like, how it is timed, or which syllables get the high/low melody notes.
+
+### 1. Which sentence gets generated — the phrase text
+- Input: the `text` field in the `POST /api/v1/phrases` request body. It is normalized (whitespace collapsed) and must be non-empty in `backend/app/services/intoned_synthesis.py::IntonedSynthesisService.synthesize`.
+
+### 2. Base speech (Kokoro TTS) — `backend/app/services/tts_base.py`
+- `KokoroTts.synthesize(text)` — renders base speech via the local Kokoro pipeline; `get_base_tts()` builds it from environment variables at startup.
+- `KOKORO_SPEED` env var (default `1.0`) — base speed multiplier (`_resolve_speed`).
+- `KOKORO_VOICE` env var (default `af_heart`) — Kokoro voice pack name (`_voice_argument`).
+- `KOKORO_VOICE_PATH` env var — optional local `.pt` voice pack; overrides `KOKORO_VOICE`.
+- `KOKORO_REPO_ID` env var (default `hexgrad/Kokoro-82M`) — Hugging Face model repo.
+- `KOKORO_LANG_CODE` env var (`a` = American English, `b` = British English).
+- `KOKORO_DEVICE` env var (`cpu` or `cuda`; unset = Kokoro auto-select).
+- Constant: `KOKORO_SAMPLE_RATE_HZ = 24_000` — Kokoro source sample rate; resampled to 16 kHz during intoned rendering.
+- Environment file: `backend/.env` (see the "Environment variables" table for the full list).
+
+### 3. Syllable split + lexical stress (which syllables are high vs low) — `backend/app/services/syllable_stress.py`
+- `SyllableStressService.plan(text)` — tokenizes, syllabifies, assigns lexical stress, applies the function-word rule, and assigns per-syllable onsets (`syllable_onsets_ms`).
+- `f0_for_stress(stress)` — maps `"high"` → `F_HIGH_HZ` and `"low"` → `F_LOW_HZ`.
+- `FUNCTION_WORDS` frozenset — words forced to `"low"` regardless of CMU/g2p lexical stress (articles, pronouns, prepositions, etc.).
+- `CONTRACTION_FUNCTION_WORDS` — contraction variants forced to low.
+- `CMU_VOWELS`, `PRIMARY_STRESS`, `SECONDARY_STRESS`, `UNSTRESSED` — ARPAbet vowel/stress digit handling.
+- `default_syllabification_backend()` — selects `cmudict` → `g2p_en` → deterministic heuristic fallback per word.
+
+### 4. Pitch melody + beat timing (the intonation) — `backend/app/services/intoned_synthesis.py` + `backend/app/core/constants.py`
+- `BPM = 55` and `T_BEAT_MS = 1090.9` — one syllable per beat; output duration is exactly N beats (onset i = i × T_BEAT_MS).
+- `F_LOW_HZ = 130.8` (C3) and `F_HIGH_HZ = 155.6` (Eb3) — the two melody notes; `f0_for_stress` picks one per syllable stress.
+- `IntonedSynthesisService.synthesize(text, phrase_id)` — orchestrates base speech → span extraction → per-syllable retarget → beat-grid placement → WAV encode → verification.
+- `render_retargeted_syllable(...)` — Praat per-syllable F0 flatten + retarget to the target note (with pitch-preserving time compression for over-long syllables).
+- `_render_intoned_samples(...)` — places processed syllables onto the exact beat grid with cross-fades.
+- `verify_rendered_phrase(...)` — enforces beat-grid onsets, exact N-beat duration, and per-syllable F0 within tolerance against the rendered output.
+- Module constants in `intoned_synthesis.py`: `PITCH_FLOOR_HZ=60.0`, `PITCH_CEILING_HZ=400.0`, `CROSS_FADE_MS=20.0`, `MIN_SYLLABLE_ACTIVE_SECONDS=0.03`, `PRAAT_MIN_ANALYSIS_SECONDS=0.12`, `END_OF_SYLLABLE_GAP_SECONDS=0.04`, `_F0_TOLERANCE_HZ=5.0`.
+
+### 5. Output audio format — `backend/app/core/constants.py`
+- `AUDIO_SAMPLE_RATE_HZ = 16_000`, `AUDIO_CHANNELS = 1`, `AUDIO_SAMPLE_WIDTH_BITS = 16` — the rendered WAV contract (16 kHz mono 16-bit PCM).
+- `REFERENCE_OBJECT_PATH_TEMPLATE = "{phrase_id}/ref_55bpm.wav"` — storage object path for the generated reference audio.
+- `DEFAULT_QUESTION_PROMPT = "What would you like to say?"` — fallback `question_prompt` metadata when phrase creation omits it.
+
+### What does NOT affect the generated sentence
+- Phase scoring thresholds (`PHASE_3_4_THRESHOLDS`, `PHASE_5_THRESHOLDS` in `core/constants.py`) and the pronunciation/prosody/pitch calibration ceilings in `pronunciation.py`, `prosody.py`, `pitch.py` — these govern whether a user's attempt passes, not how the reference sentence is generated.
+- Supabase/CORS/ffmpeg environment variables — these affect connectivity and audio processing plumbing, not the sentence melody or wording.
+
+> **Caution:** `BPM`, `T_BEAT_MS`, `F_LOW_HZ`, and `F_HIGH_HZ` are contract constants. Changing them alters every stored phrase's timing/pitch metadata and breaks stored reference audio consistency; the unit tests assert the exact reported values, so tests must be updated alongside any change.
+
 ## Error shape
 
 All API errors use `{detail: {code, message}}` with a stable machine-readable `code` (e.g. `INVALID_PHRASE`, `PHRASE_NOT_READY`, `SYNTHESIS_UNAVAILABLE`).

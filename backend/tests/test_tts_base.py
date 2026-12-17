@@ -12,7 +12,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from backend.app.services.tts_base import (
+from backend.app.services.tts_base.tts_base import (
     KOKORO_SAMPLE_RATE_HZ,
     KokoroTts,
     SynthesizedSpeech,

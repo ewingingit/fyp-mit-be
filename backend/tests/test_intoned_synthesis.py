@@ -21,14 +21,16 @@ from backend.app.core.constants import (
     F_LOW_HZ,
     T_BEAT_MS,
 )
-from backend.app.services import audio_utils, intoned_synthesis, tts_base
-from backend.app.services.intoned_synthesis import (
+from backend.app.services.create_sentence import audio_utils
+from backend.app.services.intoned_synthesis import intoned_synthesis
+from backend.app.services.tts_base import tts_base
+from backend.app.services.intoned_synthesis.intoned_synthesis import (
     IntonedSynthesisService,
     SynthesisError,
     render_retargeted_syllable,
     verify_rendered_phrase,
 )
-from backend.app.services.syllable_stress import (
+from backend.app.services.create_sentence.syllable_stress import (
     HeuristicSyllabificationBackend,
     SyllableStressService,
 )
@@ -169,7 +171,7 @@ def test_short_syllables_are_padded_without_placeholder_and_overlong_syllable_is
 
 
 def test_overlong_syllable_in_one_beat_phrase_has_no_overlap_or_truncation_error() -> None:
-    from backend.app.services.syllable_stress import WordSyllables
+    from backend.app.services.create_sentence.syllable_stress import WordSyllables
 
     sample_rate = SR
 

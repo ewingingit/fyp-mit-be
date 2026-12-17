@@ -441,7 +441,7 @@ class SyntheticTts:
         self.amplitude = float(amplitude)
 
     def synthesize(self, text: str) -> SynthesizedSpeech:
-        from .syllable_stress import SyllableStressService
+        from ..create_sentence.syllable_stress import SyllableStressService
 
         try:
             syllable_count = max(1, SyllableStressService().plan(text).syllable_count)

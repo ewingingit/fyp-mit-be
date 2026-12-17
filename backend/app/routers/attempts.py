@@ -44,7 +44,7 @@ from starlette.concurrency import run_in_threadpool
 
 from ..core.constants import API_V1_PREFIX, recording_object_path
 from ..models import ApiResponse, SessionCreate
-from ..services.attempt_service import (
+from ..services.attempt_service.attempt_service import (
     PHRASE_NOT_FOUND_MESSAGE,
     UNKNOWN_ATTEMPT_MESSAGE,
     UNKNOWN_SESSION_MESSAGE,
@@ -57,14 +57,14 @@ from ..services.attempt_service import (
     repository_unavailable,
     validate_upload_recording,
 )
-from ..services.audio_normalization import (
+from ..services.audio_normalization.audio_normalization import (
     MIN_ACTIVE_DURATION_MS,
     MIN_TOTAL_DURATION_MS,
     AudioNormalizationError,
     new_attempt_temp_directory,
     suffix_for_recording,
 )
-from ..services.session_persistence import (
+from ..services.session_persistence.session_persistence import (
     DuplicateAttemptError,
     SessionRepository,
     SessionRepositoryError,

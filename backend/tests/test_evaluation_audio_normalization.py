@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 from scipy.io import wavfile
 
-from backend.app.services.audio_normalization import (
+from backend.app.services.audio_normalization.audio_normalization import (
     AudioNormalizationError,
     normalize_audio,
     read_normalized_wav,
@@ -155,7 +155,7 @@ def test_real_ffmpeg_trim_removes_leading_and_trailing_not_inside(
 def test_web_android_upload_shapes_and_filenames_are_not_extension_only(
     tmp_path: Path,
 ) -> None:
-    from backend.app.services.audio_normalization import suffix_for_recording
+    from backend.app.services.audio_normalization.audio_normalization import suffix_for_recording
 
     assert suffix_for_recording("android_recording.m4a", "audio/mp4") == ".m4a"
     assert (

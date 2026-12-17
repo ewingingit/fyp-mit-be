@@ -31,8 +31,8 @@ from typing import Final
 
 import numpy as np
 
-from ..core.constants import T_BEAT_MS
-from .audio_normalization import (
+from ...core.constants import T_BEAT_MS
+from ..audio_normalization.audio_normalization import (
     MIN_ACTIVE_DURATION_MS,
     AudioNormalizationError,
     new_attempt_temp_directory,
@@ -40,8 +40,8 @@ from .audio_normalization import (
     read_normalized_wav,
     resolve_trim_window,
 )
-from .pitch import evaluate_pitch_phases_3_4
-from .pronunciation import (
+from ..f0_calibration.pitch import evaluate_pitch_phases_3_4
+from ..pronunciation.pronunciation import (
     FRAME_LENGTH_SAMPLES,
     SAMPLE_RATE_HZ,
     build_repeated_reference,
@@ -49,8 +49,8 @@ from .pronunciation import (
     evaluate_pronunciation_mfcc_dtw,
     should_use_repeated_reference,
 )
-from .prosody import evaluate_prosody
-from .scoring import clamp_score, evaluate_phase
+from ..prosody.prosody import evaluate_prosody
+from ..scoring.scoring import clamp_score, evaluate_phase
 
 ATTEMPT_PHASES: Final[tuple[int, int, int]] = (3, 4, 5)
 PITCH_PHASES: Final[tuple[int, int]] = (3, 4)
