@@ -29,7 +29,7 @@ import json
 import math
 from datetime import UTC, datetime
 from typing import Any, Literal
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, FastAPI, HTTPException, status
 from fastapi.responses import StreamingResponse
@@ -50,7 +50,10 @@ from ..services.intoned_synthesis.intoned_synthesis import (
 )
 from ..services.create_sentence.syllable_stress import SyllableStressService
 from ..services.tts_base.tts_base import TtsUnavailableError, get_base_tts
+from ..services.vocal_calibration.comfortable_pitch import PitchTargets
+from ..services.vocal_calibration.repository import CalibrationRepositoryUnavailable
 from ..supabase_client import get_supabase_client
+from .calibrations import get_repository as get_calibration_repository
 
 router = APIRouter(prefix=API_V1_PREFIX)
 
@@ -63,7 +66,7 @@ _SYNTHESIS_DEPENDENCY_STATUS: int = 503
 
 _PHRASE_SELECT_COLUMNS = (
     "id,text,question_prompt,bpm,syllables,syllable_onsets_ms,reference_f0_hz,"
-    "reference_audio_path,created_at"
+    "reference_audio_path,created_at,calibration_id,target_low_hz,target_high_hz"
 )
 
 
@@ -127,6 +130,33 @@ def _validate_question_prompt(value: str | None) -> str:
     if len(prompt) > _MAX_QUESTION_PROMPT_LENGTH:
         raise _invalid_phrase(f"question_prompt exceeds {_MAX_QUESTION_PROMPT_LENGTH} characters.")
     return prompt
+
+
+_CALIBRATION_NOT_FOUND_MESSAGE = "No vocal calibration exists for the supplied calibration_id."
+
+
+def _validate_calibration_uuid(calibration_id: str) -> None:
+    """Return ``404 CALIBRATION_NOT_FOUND`` for malformed UUIDs (not 503)."""
+
+    try:
+        UUID(calibration_id)
+    except (ValueError, AttributeError, TypeError):
+        raise _error(404, "CALIBRATION_NOT_FOUND", _CALIBRATION_NOT_FOUND_MESSAGE)
+
+
+def _resolve_calibration(calibration_id: str):
+    """Look up a stored calibration; 404 not found / 503 store unavailable."""
+
+    repository = get_calibration_repository()
+    try:
+        calibration = repository.get_calibration(calibration_id)
+    except CalibrationRepositoryUnavailable as exc:
+        raise _error(503, "SUPABASE_UNAVAILABLE", "Supabase persistence is unavailable.") from exc
+    except Exception as exc:
+        raise _error(503, "SUPABASE_UNAVAILABLE", "Supabase persistence is unavailable.") from exc
+    if calibration is None:
+        raise _error(404, "CALIBRATION_NOT_FOUND", _CALIBRATION_NOT_FOUND_MESSAGE)
+    return calibration
 
 
 # ---------------------------------------------------------------------------
@@ -207,6 +237,7 @@ def _row_to_phrase(row: dict) -> Phrase:
     f0s = _number_list(row.get("reference_f0_hz"))
     reference_audio_path = row.get("reference_audio_path")
     created_at = str(row.get("created_at") or datetime.now(UTC).isoformat())
+    calibration_id = row.get("calibration_id")
     return Phrase(
         id=str(row.get("id") or ""),
         text=str(row.get("text") or ""),
@@ -218,7 +249,22 @@ def _row_to_phrase(row: dict) -> Phrase:
         reference_audio_path=str(reference_audio_path) if reference_audio_path else None,
         created_at=created_at,
         syllable_count=len(syllable_items) if syllable_items else None,
+        calibration_id=str(calibration_id) if calibration_id else None,
+        target_low_hz=_optional_float(row.get("target_low_hz")),
+        target_high_hz=_optional_float(row.get("target_high_hz")),
     )
+
+
+def _optional_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(numeric):
+        return None
+    return numeric
 
 
 def _find_phrase_by_text(text: str) -> Phrase | None:
@@ -237,6 +283,9 @@ def _insert_phrase(
     object_path: str,
     phrase_id: str | None = None,
     created_at: str | None = None,
+    calibration_id: str | None = None,
+    target_low_hz: float | None = None,
+    target_high_hz: float | None = None,
 ) -> dict:
     """Insert a phrase row; JSONB payloads are real arrays, never JSON strings."""
 
@@ -253,6 +302,12 @@ def _insert_phrase(
         "reference_f0_hz": [float(value) for value in f0s],
         "created_at": timestamp,
     }
+    if calibration_id is not None:
+        payload["calibration_id"] = calibration_id
+    if target_low_hz is not None:
+        payload["target_low_hz"] = float(target_low_hz)
+    if target_high_hz is not None:
+        payload["target_high_hz"] = float(target_high_hz)
     client = get_supabase_client()
     response = (
         client.from_("phrases")
@@ -321,12 +376,27 @@ async def create_phrase_endpoint(body: PhraseCreate) -> Phrase:
     phrase_id = str(uuid4())
     object_path = REFERENCE_OBJECT_PATH_TEMPLATE.format(phrase_id=phrase_id)
 
+    pitch_targets: PitchTargets | None = None
+    calibration_id: str | None = None
+    if body.calibration_id is not None:
+        calibration_id = body.calibration_id.strip()
+        _validate_calibration_uuid(calibration_id)
+        calibration = _resolve_calibration(calibration_id)
+        pitch_targets = PitchTargets(
+            low_hz=calibration.low_hz, high_hz=calibration.high_hz
+        )
+
     try:
         synthesis_service = IntonedSynthesisService(
             tts=get_base_tts(),
             stress_service=SyllableStressService(),
         )
-        audio = synthesis_service.synthesize(text, phrase_id)
+        audio = synthesis_service.synthesize(
+            text,
+            phrase_id,
+            pitch_targets=pitch_targets,
+            calibration_id=calibration_id,
+        )
     except TtsUnavailableError as exc:
         raise _error(
             _SYNTHESIS_DEPENDENCY_STATUS,
@@ -396,6 +466,9 @@ async def create_phrase_endpoint(body: PhraseCreate) -> Phrase:
             object_path=object_path,
             phrase_id=phrase_id,
             created_at=created_at,
+            calibration_id=calibration_id,
+            target_low_hz=audio.target_low_hz,
+            target_high_hz=audio.target_high_hz,
         )
         merged = {**inserted, "reference_audio_path": object_path}
         phrase = _row_to_phrase(merged)

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import pytest
+
 import backend.app.routers.phrases as phrases_module
 from backend.app.core.constants import DEFAULT_QUESTION_PROMPT
 from backend.app.services.tts_base.tts_base import TtsUnavailableError
+from backend.app.services.vocal_calibration.repository import InMemoryCalibrationRepository
 
 
 def _detail(response) -> dict:
@@ -216,7 +219,7 @@ def test_synthesis_failure_returns_500_without_storage_or_db(client, monkeypatch
     calls: list[str] = []
     monkeypatch.setattr(phrases_module, "upload_intoned_audio", lambda *args, **kwargs: calls.append("upload"))
 
-    def _boom(self: object, text: str, phrase_id: str) -> object:
+    def _boom(self: object, text: str, phrase_id: str, **kwargs: object) -> object:
         raise phrases_module.SynthesisError("render failed")
 
     monkeypatch.setattr(phrases_module.IntonedSynthesisService, "synthesize", _boom)
@@ -231,7 +234,7 @@ def test_missing_tts_dependency_returns_503(client, monkeypatch) -> None:
     monkeypatch.setattr(
         phrases_module.IntonedSynthesisService,
         "synthesize",
-        lambda self, text, phrase_id: (_ for _ in ()).throw(phrases_module.SynthesisDependencyError("Kokoro missing")),
+        lambda self, text, phrase_id, **kwargs: (_ for _ in ()).throw(phrases_module.SynthesisDependencyError("Kokoro missing")),
     )
     response = client.post("/api/v1/phrases", json={"text": "Sleepy"})
     assert response.status_code == 503
@@ -303,3 +306,73 @@ def test_get_reference_audio_ready_phrase_streams_wav(client) -> None:
     assert response.status_code == 200
     assert str(response.headers.get("content-type", "")).startswith("audio/wav")
     assert len(response.content) > 0
+
+
+_CALIB_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+
+
+def _seed_calibration(monkeypatch) -> InMemoryCalibrationRepository:
+    repo = InMemoryCalibrationRepository()
+    repo.insert_calibration(
+        {
+            "id": _CALIB_ID,
+            "vowel": "aah",
+            "f0_hz": 98.0,
+            "low_hz": 98.0,
+            "high_hz": 98.0 * 2 ** (3 / 12),
+            "interval_semitones": 3.0,
+            "voiced_ratio": 0.9,
+            "stability_semitones": 0.1,
+            "voiced_frame_count": 100,
+            "recording_path": f"{_CALIB_ID}/vowel.wav",
+            "extractor_version": "pyin-median-iqr-v1",
+            "created_at": "2026-12-19T00:00:00Z",
+        }
+    )
+    monkeypatch.setattr(phrases_module, "get_calibration_repository", lambda: repo)
+    return repo
+
+
+def test_post_phrase_with_calibration_uses_calibrated_targets(client, monkeypatch) -> None:
+    _seed_calibration(monkeypatch)
+    low, high = 98.0, 98.0 * 2 ** (3 / 12)
+    response = client.post(
+        "/api/v1/phrases", json={"text": "I want water", "calibration_id": _CALIB_ID}
+    )
+    assert response.status_code == 201, response.text
+    body = response.json()
+    assert body["calibration_id"] == _CALIB_ID
+    assert body["target_low_hz"] == pytest.approx(low)
+    assert body["target_high_hz"] == pytest.approx(high)
+    assert body["reference_f0_hz"] == pytest.approx([low, high, high, low])
+    assert body["syllable_onsets_ms"] == [0.0, 1090.9, 2181.8, 3272.7]
+
+
+def test_post_phrase_unknown_calibration_returns_404(client, monkeypatch) -> None:
+    monkeypatch.setattr(
+        phrases_module, "get_calibration_repository", lambda: InMemoryCalibrationRepository()
+    )
+    response = client.post(
+        "/api/v1/phrases",
+        json={"text": "Sleepy", "calibration_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"},
+    )
+    assert response.status_code == 404
+    assert _detail(response)["code"] == "CALIBRATION_NOT_FOUND"
+
+
+def test_post_phrase_malformed_calibration_id_returns_404(client) -> None:
+    response = client.post(
+        "/api/v1/phrases", json={"text": "Sleepy", "calibration_id": "not-a-uuid"}
+    )
+    assert response.status_code == 404
+    assert _detail(response)["code"] == "CALIBRATION_NOT_FOUND"
+
+
+def test_post_phrase_without_calibration_has_null_calibration_fields(client) -> None:
+    response = client.post("/api/v1/phrases", json={"text": "Sleepy"})
+    assert response.status_code == 201, response.text
+    body = response.json()
+    assert body["calibration_id"] is None
+    assert body["target_low_hz"] is None
+    assert body["target_high_hz"] is None
+    assert body["reference_f0_hz"] == [155.6, 130.8]

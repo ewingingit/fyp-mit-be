@@ -34,6 +34,7 @@ from ..db.schemas import (
     SessionSummary,
     Syllable,
     TherapySession,
+    VocalCalibration,
     aggregate_session_summary,
     get_syllable_count,
 )
@@ -56,6 +57,7 @@ __all__ = [
     "Syllable",
     "SyllableStress",
     "TherapySession",
+    "VocalCalibration",
     "aggregate_session_summary",
     "get_syllable_count",
 ]

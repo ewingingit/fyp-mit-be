@@ -25,6 +25,7 @@ from pathlib import Path
 from ..services.intoned_synthesis.intoned_synthesis import IntonedSynthesisService
 from ..services.create_sentence.syllable_stress import SyllableStressService
 from ..services.tts_base.tts_base import KokoroTts
+from ..services.vocal_calibration.comfortable_pitch import pitch_targets_from_f0
 
 DEFAULT_TEXTS: tuple[str, ...] = ("I want water", "Sleepy", "I want some water")
 PREVIEW_PHRASE_ID: str = "00000000-0000-4000-8000-000000000000"
@@ -56,6 +57,15 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         default=Path(tempfile.gettempdir()) / "mit-kokoro-preview",
         help="Directory for the preview WAV files (default: %(default)s).",
     )
+    parser.add_argument(
+        "--comfortable-f0-hz",
+        type=float,
+        default=None,
+        help=(
+            "Optional comfortable F0 (Hz); when set, preview uses calibrated "
+            "low=comfortable-F0 / high=+3 st targets instead of the 130.8/155.6 defaults."
+        ),
+    )
     return parser.parse_args(argv)
 
 
@@ -69,9 +79,16 @@ def main(argv: list[str] | None = None) -> int:
         tts=KokoroTts(),
         stress_service=SyllableStressService(),
     )
+    pitch_targets = (
+        pitch_targets_from_f0(args.comfortable_f0_hz)
+        if args.comfortable_f0_hz
+        else None
+    )
 
     for index, text in enumerate(texts):
-        audio = service.synthesize(text, PREVIEW_PHRASE_ID)
+        audio = service.synthesize(
+            text, PREVIEW_PHRASE_ID, pitch_targets=pitch_targets
+        )
         output_path = output_dir / f"{index:02d}_{_sanitize_filename(text)}.wav"
         output_path.write_bytes(audio.wav_bytes)
 

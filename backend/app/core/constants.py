@@ -113,6 +113,25 @@ RECORDING_OBJECT_PATH_TEMPLATE: Final[str] = (
 )
 
 # ---------------------------------------------------------------------------
+# Vocal calibration
+# ---------------------------------------------------------------------------
+
+MELODY_INTERVAL_SEMITONES: Final[float] = 3.0
+"""Semitone interval between the low and high melody notes (+3 st).
+
+``F_LOW_HZ``/``F_HIGH_HZ`` remain the uncalibrated defaults; a per-user
+calibration sets ``low_hz`` to the measured comfortable F0 and derives
+``high_hz = low_hz * 2 ** (MELODY_INTERVAL_SEMITONES / 12)``.
+"""
+
+CALIBRATION_STORAGE_BUCKET: Final[str] = "calibrations"
+CALIBRATIONS_BUCKET: Final[str] = CALIBRATION_STORAGE_BUCKET
+CALIBRATION_OBJECT_PATH_TEMPLATE: Final[str] = "{calibration_id}/vowel.wav"
+CALIBRATION_F0_MIN_HZ: Final[float] = 65.0
+CALIBRATION_F0_MAX_HZ: Final[float] = 330.0
+"""Accepted comfortable-F0 range; a median outside this range is rejected."""
+
+# ---------------------------------------------------------------------------
 # API defaults
 # ---------------------------------------------------------------------------
 
@@ -140,3 +159,9 @@ def recording_object_path(session_id: str, phase_number: int, attempt_number: in
         phase_number=phase_number,
         n=attempt_number,
     )
+
+
+def calibration_object_path(calibration_id: str) -> str:
+    """Return ``{calibration_id}/vowel.wav`` for the ``calibrations`` bucket."""
+
+    return CALIBRATION_OBJECT_PATH_TEMPLATE.format(calibration_id=calibration_id)

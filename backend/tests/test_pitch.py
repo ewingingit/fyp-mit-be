@@ -40,7 +40,7 @@ def render_syllable(
 
 def test_pyin_signature_constants_and_synthetic_sine_f0() -> None:
     assert PITCH_FMIN_HZ == 60.0
-    assert PITCH_FMAX_HZ == 400.0
+    assert PITCH_FMAX_HZ == 500.0
     voiced = extract_voiced_f0_hz(render_syllable(F_LOW_HZ), SR)
     assert voiced.size > 0
     # Synthetic sine has no speaker variation; allow pyin frame-boundary error.
@@ -158,3 +158,22 @@ def test_phase5_pitch_exempt_and_phase3_4_only() -> None:
     assert not evaluate_phase(4, {"pronunciation": 100, "prosody": 100, "pitch": None})
     assert evaluate_phase(3, {"pronunciation": 100, "prosody": 100, "pitch": 60})
     assert evaluate_phase(4, {"pronunciation": 100, "prosody": 100, "pitch": 60})
+
+
+def test_pitch_scoring_is_transposition_invariant_for_calibrated_reference() -> None:
+    # Both reference and user contours are converted to semitones relative to
+    # the same fixed origin (F_LOW_HZ), so a user who matches a calibrated
+    # reference (98/116.54 Hz, well below the 130.8/155.6 defaults) scores ~100.
+    low, high = 98.0, 98.0 * 2 ** (3 / 12)
+    assert float(hz_to_semitones(low, F_LOW_HZ)) < 0.0  # 98 Hz sits below C3
+    ref_semitones = hz_to_semitones(np.asarray([low, high]), F_LOW_HZ)
+    user_semitones = hz_to_semitones(np.asarray([low, high]), F_LOW_HZ)
+    error = pitch_distance_for_syllable(ref_semitones, user_semitones)
+    assert error == pytest.approx(0.0)
+    assert pitch_calibration(error) == pytest.approx(100.0)
+
+    # The origin is fixed, not normalized away: a default-pitch user vs. a
+    # calibrated reference yields a real, non-zero error.
+    default_semitones = hz_to_semitones(np.asarray([F_LOW_HZ, F_HIGH_HZ]), F_LOW_HZ)
+    mismatched = pitch_distance_for_syllable(default_semitones, user_semitones)
+    assert mismatched > 0.0

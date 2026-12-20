@@ -105,10 +105,19 @@ class SyllabificationBackend(Protocol):
     def is_function_word(self, word: str) -> bool: ...
 
 
-def f0_for_stress(stress: SyllableStress) -> float:
-    """Map relative stress to the prototype melody F0 values."""
+def f0_for_stress(
+    stress: SyllableStress,
+    *,
+    low_hz: float = F_LOW_HZ,
+    high_hz: float = F_HIGH_HZ,
+) -> float:
+    """Map relative stress to a melody F0 value.
 
-    return F_HIGH_HZ if stress == "high" else F_LOW_HZ
+    Defaults to the prototype ``F_HIGH_HZ``/``F_LOW_HZ``; calibrated callers
+    supply their own ``low_hz``/``high_hz`` targets.
+    """
+
+    return high_hz if stress == "high" else low_hz
 
 
 def syllable_onsets_ms(syllable_count: int) -> list[float]:

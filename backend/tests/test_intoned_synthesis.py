@@ -34,6 +34,7 @@ from backend.app.services.create_sentence.syllable_stress import (
     HeuristicSyllabificationBackend,
     SyllableStressService,
 )
+from backend.app.services.vocal_calibration.comfortable_pitch import PitchTargets
 
 SR = AUDIO_SAMPLE_RATE_HZ
 BEAT_SECONDS = T_BEAT_MS / 1000.0
@@ -125,7 +126,9 @@ def test_sampled_f0_near_target_per_syllable_and_silence_gaps() -> None:
         end = start + BEAT_SECONDS
         target = audio.reference_f0_hz[index]
         values = intoned_synthesis._f0_values_in_window(sound, start, end)
-        assert any(abs(value - target) <= 5.0 for value in values), (index, target, values[:10])
+        assert any(
+            abs(1200.0 * math.log2(value / target)) <= 50.0 for value in values
+        ), (index, target, values[:10])
 
         slot_start = round(start * sample_rate)
         slot_end = round(end * sample_rate)
@@ -151,7 +154,8 @@ def test_praat_pitch_retargeting_on_synthetic_source_for_low_and_high() -> None:
         middle_start = rendered_duration * 0.25
         middle_end = rendered_duration * 0.75
         measured = intoned_synthesis._estimate_f0(sound, middle_start, middle_end)
-        assert measured == pytest.approx(target, abs=5.0)
+        assert measured is not None
+        assert abs(1200.0 * math.log2(measured / target)) <= 50.0
         assert float(np.max(np.abs(rendered))) > 0.01
 
 
@@ -298,3 +302,65 @@ def test_metadata_jsonb_arrays_are_valid_json_and_unicode_syllables_are_preserve
     assert decoded["syllable_onsets_ms"] == audio.syllable_onsets_ms
     assert decoded["reference_f0_hz"] == audio.reference_f0_hz
     assert len(decoded["syllables"]) == len(audio.syllable_onsets_ms) == len(audio.reference_f0_hz)
+
+
+def test_calibrated_targets_follow_stress_and_keep_beat_grid() -> None:
+    low, high = 98.0, 98.0 * (2.0 ** (3.0 / 12.0))
+    targets = PitchTargets(low_hz=low, high_hz=high)
+    audio = _service().synthesize(
+        "I want water", PHRASE_ID, pitch_targets=targets, calibration_id="calib-1"
+    )
+    n = len(audio.plan.syllables)
+    assert n == 4
+    assert audio.reference_f0_hz == [low, high, high, low]
+    assert audio.syllable_onsets_ms == [0.0, 1090.9, 2181.8, 3272.7]
+    assert audio.target_low_hz == low
+    assert audio.target_high_hz == high
+    assert audio.calibration_id == "calib-1"
+    assert audio.duration_seconds == pytest.approx(n * BEAT_SECONDS, abs=1.0 / SR)
+
+    verify_rendered_phrase(
+        samples=np.asarray(audio.samples, dtype=np.float64),
+        sample_rate=audio.sample_rate,
+        syllable_count=n,
+        syllable_onsets_ms=audio.syllable_onsets_ms,
+        reference_f0_hz=audio.reference_f0_hz,
+        pitch_targets=targets,
+    )
+
+
+def test_default_synthesize_has_no_calibration_metadata() -> None:
+    audio = _service().synthesize("I want water", PHRASE_ID)
+    assert audio.target_low_hz is None
+    assert audio.target_high_hz is None
+    assert audio.calibration_id is None
+    assert audio.reference_f0_hz == [F_LOW_HZ, F_HIGH_HZ, F_HIGH_HZ, F_LOW_HZ]
+
+
+def test_verifier_accepts_calibrated_and_rejects_unallowed_or_out_of_range() -> None:
+    audio = _service().synthesize("Sleepy", PHRASE_ID)
+    samples = np.asarray(audio.samples, dtype=np.float64)
+    n = len(audio.plan.syllables)
+    calibrated = PitchTargets(low_hz=98.0, high_hz=98.0 * 2 ** (3 / 12))
+
+    # A target outside the supplied calibrated set is rejected.
+    with pytest.raises(SynthesisError):
+        verify_rendered_phrase(
+            samples=samples,
+            sample_rate=audio.sample_rate,
+            syllable_count=n,
+            syllable_onsets_ms=audio.syllable_onsets_ms,
+            reference_f0_hz=[99.0] * n,
+            pitch_targets=calibrated,
+        )
+
+    # An out-of-analysis-range target is rejected.
+    with pytest.raises(SynthesisError):
+        verify_rendered_phrase(
+            samples=samples,
+            sample_rate=audio.sample_rate,
+            syllable_count=n,
+            syllable_onsets_ms=audio.syllable_onsets_ms,
+            reference_f0_hz=[600.0] * n,
+            pitch_targets=calibrated,
+        )

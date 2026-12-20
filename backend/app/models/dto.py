@@ -53,10 +53,14 @@ class PhraseCreate(BaseModel):
 
     ``question_prompt`` is optional; the backend supplies
     ``backend.app.constants.DEFAULT_QUESTION_PROMPT`` when omitted or null.
+    ``calibration_id`` is optional; when supplied, the phrase is rendered with
+    the stored calibration's low/high melody targets instead of the default
+    ``F_LOW_HZ``/``F_HIGH_HZ``.
     """
 
     text: str = Field(min_length=1)
     question_prompt: str | None = None
+    calibration_id: str | None = None
 
 
 class SessionCreate(BaseModel):

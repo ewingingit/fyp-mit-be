@@ -6,8 +6,9 @@ Implements FR-PHR-03 synthesis steps:
 2. Synthesize base speech once via an injected :class:`.tts_base.BaseTts`
    (local Kokoro base TTS; synthetic audio injected in tests).
 3. Extract + align per-syllable boundaries from base speech.
-4. Flatten + retarget each syllable F0 to ``F_LOW_HZ`` / ``F_HIGH_HZ`` using
-   **praat-parselmouth** (Praat Manipulation / PitchTier + overlap-add).
+4. Flatten + retarget each syllable F0 to the low/high melody targets (default
+   ``F_LOW_HZ`` / ``F_HIGH_HZ``; optional calibrated ``PitchTargets`` per phrase)
+   using **praat-parselmouth** (Praat Manipulation / PitchTier + overlap-add).
 5. Space syllable onsets exactly one per beat at 55 BPM
    (``T_BEAT_MS = 1090.9``; onset i = i * T_BEAT_MS).
 6. Trim + pitch-process each syllable independently; over-long syllables are
@@ -19,14 +20,17 @@ Implements FR-PHR-03 synthesis steps:
    16 kHz contract; output duration is exactly N beats; F0 + timing are verified
    against the rendered output before returning.
 
-No SLP syllable/stress override, no vocal calibration, no external STT, no
-external pronunciation APIs.  Temporary-file work, when used by adapters, is
-always cleaned up; this renderer operates in memory.
+No SLP syllable/stress override and no external STT or pronunciation APIs.
+Vocal calibration is optional: callers may pass calibrated ``PitchTargets`` to
+``synthesize``; when omitted, the default ``F_LOW_HZ``/``F_HIGH_HZ`` targets are
+used.  Temporary-file work, when used by adapters, is always cleaned up; this
+renderer operates in memory.
 """
 
 from __future__ import annotations
 
 import itertools
+import math
 from dataclasses import dataclass
 from dataclasses import replace as dataclass_replace
 from typing import Any
@@ -55,9 +59,10 @@ from ..create_sentence.syllable_stress import (
     syllable_onsets_ms,
 )
 from ..tts_base.tts_base import BaseTts, SynthesizedSpeech, TtsUnavailableError
+from ..vocal_calibration.comfortable_pitch import PitchTargets
 
 _SYNTHESIS_SAMPLE_RATE_HZ: int = AUDIO_SAMPLE_RATE_HZ
-_F0_TOLERANCE_HZ: float = 5.0
+_F0_TOLERANCE_CENTS: float = 50.0
 _BPM: int = BPM
 
 T_BEAT_SECONDS: float = T_BEAT_MS / 1000.0
@@ -66,7 +71,7 @@ F_LOW: float = F_LOW_HZ
 F_HIGH: float = F_HIGH_HZ
 
 PITCH_FLOOR_HZ: float = 60.0
-PITCH_CEILING_HZ: float = 400.0
+PITCH_CEILING_HZ: float = 500.0
 MIN_SYLLABLE_ACTIVE_SECONDS: float = 0.03
 PRAAT_MIN_ANALYSIS_SECONDS: float = 0.12
 END_OF_SYLLABLE_GAP_SECONDS: float = 0.04
@@ -97,6 +102,9 @@ class IntonedPhraseAudio:
     plan: SyllablePlan
     syllable_onsets_ms: list[float]
     reference_f0_hz: list[float]
+    target_low_hz: float | None = None
+    target_high_hz: float | None = None
+    calibration_id: str | None = None
 
     @property
     def duration_seconds(self) -> float:
@@ -130,6 +138,9 @@ class IntonedPhraseAudio:
             reference_audio_path=reference_audio_path,
             created_at=created_at,
             syllable_count=len(self.plan.syllables),
+            calibration_id=self.calibration_id,
+            target_low_hz=self.target_low_hz,
+            target_high_hz=self.target_high_hz,
         )
 
 
@@ -144,19 +155,42 @@ class IntonedSynthesisService:
         self.tts = tts
         self.stress_service = stress_service or SyllableStressService()
 
-    def synthesize(self, text: str, phrase_id: str) -> IntonedPhraseAudio:
-        """Synthesize + verify one intoned WAV; metadata is never invented."""
+    def synthesize(
+        self,
+        text: str,
+        phrase_id: str,
+        *,
+        pitch_targets: PitchTargets | None = None,
+        calibration_id: str | None = None,
+    ) -> IntonedPhraseAudio:
+        """Synthesize + verify one intoned WAV; metadata is never invented.
+
+        ``pitch_targets`` defaults to ``PitchTargets(F_LOW_HZ, F_HIGH_HZ)``.
+        A calibrated phrase passes its own low/high targets (and optional
+        ``calibration_id`` for traceability).
+        """
 
         normalized_text = " ".join(text.strip().split())
         if not normalized_text:
             raise SynthesisError("Phrase text must be non-empty.")
+
+        targets = pitch_targets or PitchTargets(
+            low_hz=F_LOW_HZ, high_hz=F_HIGH_HZ
+        )
 
         plan = self.stress_service.plan(normalized_text)
         syllable_count = len(plan.syllables)
         if syllable_count == 0:
             raise SynthesisError("Phrase produced no syllables to render.")
 
-        f0_values = [f0_for_stress(segment.stress) for segment in plan.syllables]
+        f0_values = [
+            f0_for_stress(
+                segment.stress,
+                low_hz=targets.low_hz,
+                high_hz=targets.high_hz,
+            )
+            for segment in plan.syllables
+        ]
         onsets = syllable_onsets_ms(syllable_count)
         segments = [
             dataclass_replace(segment, onset_ms=onset)
@@ -185,6 +219,7 @@ class IntonedSynthesisService:
                     syllable_count=syllable_count,
                     syllable_onsets_ms=onsets,
                     reference_f0_hz=f0_values,
+                    pitch_targets=targets,
                 )
                 break
             except SynthesisDependencyError:
@@ -213,6 +248,9 @@ class IntonedSynthesisService:
             plan=plan,
             syllable_onsets_ms=[float(onset) for onset in onsets],
             reference_f0_hz=[float(f0) for f0 in f0_values],
+            target_low_hz=targets.low_hz if pitch_targets is not None else None,
+            target_high_hz=targets.high_hz if pitch_targets is not None else None,
+            calibration_id=calibration_id,
         )
 
     def _synthesize_base_speech(self, text: str) -> SynthesizedSpeech:
@@ -382,10 +420,12 @@ def render_retargeted_syllable(
 ) -> np.ndarray:
     """Pitch-flatten + retarget one syllable, optionally pitch-preserving fit.
 
-    ``target_f0_hz`` must be F_LOW_HZ or F_HIGH_HZ for production rendering;
-    synthetic Praat tests may use any positive target.  A clear error is raised
-    if praat-parselmouth is unavailable or no usable source syllable exists;
-    no fabricated output is returned.
+    ``target_f0_hz`` may be any positive finite target within the analysis range
+    ``[PITCH_FLOOR_HZ, PITCH_CEILING_HZ]``; production rendering uses the phrase's
+    low/high melody targets (defaults or calibrated), while synthetic Praat tests
+    may use any positive target.  A clear error is raised if praat-parselmouth is
+    unavailable or no usable source syllable exists; no fabricated output is
+    returned.
     """
 
     samples = np.asarray(segment, dtype=np.float64).reshape(-1)
@@ -891,19 +931,29 @@ def _estimate_f0(sound: Any, start_seconds: float, end_seconds: float) -> float 
     return float(frequencies[len(frequencies) // 2])
 
 
+def _cents_difference(value_hz: float, target_hz: float) -> float:
+    """Signed cents difference of ``value_hz`` from ``target_hz``."""
+
+    return 1200.0 * math.log2(float(value_hz) / float(target_hz))
+
+
 def verify_rendered_phrase(
     samples: np.ndarray,
     sample_rate: int,
     syllable_count: int,
     syllable_onsets_ms: list[float],
     reference_f0_hz: list[float],
-    f0_tolerance_hz: float = _F0_TOLERANCE_HZ,
+    f0_tolerance_cents: float = _F0_TOLERANCE_CENTS,
+    pitch_targets: PitchTargets | None = None,
 ) -> None:
     """Verify rendered timing + sampled per-syllable F0 + no overlaps.
 
     Checks are deliberately against rendered output, not merely construction
     intent.  Missing verification data is an error; syllables are never marked
-    correct based on invented metadata.
+    correct based on invented metadata.  Each per-syllable target must be
+    finite, positive, within ``[PITCH_FLOOR_HZ, PITCH_CEILING_HZ]`` and — when
+    ``pitch_targets`` is supplied — one of its low/high values; otherwise the
+    default ``F_LOW_HZ``/``F_HIGH_HZ`` pair is accepted.
     """
 
     rendered = np.asarray(samples, dtype=np.float64).reshape(-1)
@@ -956,13 +1006,25 @@ def verify_rendered_phrase(
         if not f0_values:
             raise SynthesisError(f"Rendered syllable {index} has no measurable voiced F0.")
         target = float(reference_f0_hz[index])
-        if target not in (F_LOW_HZ, F_HIGH_HZ):
+        allowed = {pitch_targets.low_hz, pitch_targets.high_hz} if pitch_targets else {F_LOW_HZ, F_HIGH_HZ}
+        if not (math.isfinite(target) and PITCH_FLOOR_HZ <= target <= PITCH_CEILING_HZ):
             raise SynthesisError(f"Rendered syllable {index} has invalid target F0 {target}.")
+        if target not in allowed:
+            raise SynthesisError(
+                f"Rendered syllable {index} target F0 {target} is not in the allowed melody set."
+            )
 
         # Voiceless consonant frames at syllable edges cannot carry F0; verify
         # actual voiced frames at the syllable's target pitch rather than
         # averaging consonant pitch artifacts or requiring every frame to match.
-        near_target = [value for value in f0_values if abs(value - target) <= f0_tolerance_hz]
+        # Cents-based tolerance keeps verification equally strict across low and
+        # high calibrated targets (a fixed 5 Hz is loose at 65 Hz and tight at
+        # ~392 Hz).
+        near_target = [
+            value
+            for value in f0_values
+            if abs(_cents_difference(value, target)) <= f0_tolerance_cents
+        ]
         if not near_target:
             measured_values = sorted(f0_values)
             measured = measured_values[len(measured_values) // 2]

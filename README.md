@@ -104,7 +104,7 @@ Copy-Item .env.example .env
 
 ## Database
 
-Apply `supabase/migrations/20261208000000_mit_prototype.sql` (creates `phrases`, `therapy_sessions`, `phase_attempts`, private Storage buckets `phrases` and `recordings`, and RLS). It is not applied automatically.
+Apply `supabase/migrations/20261208000000_mit_prototype.sql` (creates `phrases`, `therapy_sessions`, `phase_attempts`, private Storage buckets `phrases` and `recordings`, and RLS), then `supabase/migrations/20261219000000_vocal_calibration.sql` (adds `vocal_calibrations`, the nullable `phrases.calibration_id`/`target_low_hz`/`target_high_hz` columns, and the private `calibrations` bucket). Migrations are not applied automatically.
 
 ## Start the server
 
@@ -154,6 +154,8 @@ Writes preview WAVs to a temporary output directory; never uploads or inserts ro
 | `POST /api/v1/phrases` | Create + synthesize + cache an intoned phrase (201) |
 | `GET /api/v1/phrases` | List phrases |
 | `GET /api/v1/phrases/{phrase_id}/reference-audio` | Stream the phrase's reference WAV (404 if not ready) |
+| `POST /api/v1/calibrations` | Upload a sustained vowel; measure comfortable F0 and store calibration (201) |
+| `GET /api/v1/calibrations/{calibration_id}` | Fetch a stored calibration (404 if not found) |
 | `POST /api/v1/sessions` | Start a therapy session for a ready phrase (201) |
 | `GET /api/v1/sessions/{session_id}` | Session summary with phase attempts |
 | `POST /api/v1/sessions/{session_id}/attempts` | Submit a phase recording (multipart) + metadata JSON; scoring runs in background (201) |
@@ -164,7 +166,8 @@ There are no synthesis-jobs endpoints; phrase creation is synchronous (create + 
 
 ## Data flow
 
-- **Phrase creation** (`POST /api/v1/phrases`): syllabify + lexical stress (`services/syllable_stress.py`), synthesize base speech with Kokoro (`services/tts_base.py` -> `services/intoned_synthesis.py`), verify syllable spans + per-syllable F0 targets (`F_LOW_HZ=130.8`, `F_HIGH_HZ=155.6`) with Praat, place each syllable on the 55 BPM beat grid, render a 16 kHz mono 16-bit PCM WAV, upload it to the private `phrases` storage bucket, then insert the phrase row (syllables, onsets, F0, reference audio path).
+- **Vocal calibration** (`POST /api/v1/calibrations`): the client records a sustained "aahh"/"uhhh"; the backend normalizes it to 16 kHz mono WAV (ffmpeg), measures the comfortable F0 with `librosa.pyin` (median + stability/voiced checks), derives `low_hz = f0` and `high_hz = low_hz * 2^(3/12)` (+3 semitones), uploads the WAV to the private `calibrations` bucket, and inserts a `vocal_calibrations` row.
+- **Phrase creation** (`POST /api/v1/phrases`): syllabify + lexical stress (`services/syllable_stress.py`), synthesize base speech with Kokoro (`services/tts_base.py` -> `services/intoned_synthesis.py`), verify syllable spans + per-syllable F0 targets with Praat, place each syllable on the 55 BPM beat grid, render a 16 kHz mono 16-bit PCM WAV, upload it to the private `phrases` storage bucket, then insert the phrase row (syllables, onsets, F0, reference audio path). Per-syllable targets default to `F_LOW_HZ=130.8` / `F_HIGH_HZ=155.6`; when `calibration_id` is supplied, they use the calibration's low/high targets instead (and the phrase row stores `calibration_id`, `target_low_hz`, `target_high_hz`).
 - **Attempts** (Phases 3-5): submit a recording (multipart `recording` + JSON `metadata`: `phase_number`, `attempt_number`, `tap_timestamps_ms`, trim window). The recording is validated (decode, duration, trim) and normalized to 16 kHz mono 16-bit PCM. Scoring runs in the background: ffmpeg/librosa/scipy DSP - pronunciation (MFCC + DTW alignment over reference-active syllable windows), prosody (DTW warping-path deviation), pitch (per-syllable F0 via pyin vs. the reference contour; Phases 3/4 only). Phase gates (pronunciation/prosody >= 80 for Phases 3-5; pitch >= 60 for Phases 3/4; Phase 5 pitch exempt). Failed evaluations are stored as `evaluation_status='failed'` with an error code/message; scores are never invented.
 - **Override** only changes `passed` + `overridden`; it never changes measured DSP scores.
 
@@ -201,7 +204,19 @@ The "sentence generated" is the intoned 55 BPM reference WAV produced for each p
 - `render_retargeted_syllable(...)` — Praat per-syllable F0 flatten + retarget to the target note (with pitch-preserving time compression for over-long syllables).
 - `_render_intoned_samples(...)` — places processed syllables onto the exact beat grid with cross-fades.
 - `verify_rendered_phrase(...)` — enforces beat-grid onsets, exact N-beat duration, and per-syllable F0 within tolerance against the rendered output.
-- Module constants in `intoned_synthesis.py`: `PITCH_FLOOR_HZ=60.0`, `PITCH_CEILING_HZ=400.0`, `CROSS_FADE_MS=20.0`, `MIN_SYLLABLE_ACTIVE_SECONDS=0.03`, `PRAAT_MIN_ANALYSIS_SECONDS=0.12`, `END_OF_SYLLABLE_GAP_SECONDS=0.04`, `_F0_TOLERANCE_HZ=5.0`.
+- Module constants in `intoned_synthesis.py`: `PITCH_FLOOR_HZ=60.0`, `PITCH_CEILING_HZ=500.0`, `CROSS_FADE_MS=20.0`, `MIN_SYLLABLE_ACTIVE_SECONDS=0.03`, `PRAAT_MIN_ANALYSIS_SECONDS=0.12`, `END_OF_SYLLABLE_GAP_SECONDS=0.04`, `_F0_TOLERANCE_CENTS=50.0`.
+
+### 6. Vocal calibration (optional per-phrase melody targets)
+
+By default, every phrase is rendered with the fixed two-note melody `F_LOW_HZ=130.8` / `F_HIGH_HZ=155.6`. A clinician can instead capture a patient's comfortable pitch and render phrases against that:
+
+- `POST /api/v1/calibrations` (multipart `recording` + optional `metadata` JSON `{"vowel": "aah" | "uhh"}`) measures the sustained vowel's comfortable F0 and stores `low_hz`/`high_hz` targets.
+- Pass `calibration_id` on `POST /api/v1/phrases` to render that phrase with the stored targets: the comfortable F0 becomes the low note, and the high note is `low_hz * 2^(3/12)` (+3 semitones, `MELODY_INTERVAL_SEMITONES`).
+- When `calibration_id` is omitted, `F_LOW_HZ`/`F_HIGH_HZ` remain the defaults (backward compatible).
+- Related constants in `backend/app/core/constants.py`: `MELODY_INTERVAL_SEMITONES=3.0`, `CALIBRATION_F0_MIN_HZ=65.0`, `CALIBRATION_F0_MAX_HZ=330.0`, `CALIBRATION_STORAGE_BUCKET="calibrations"`, `CALIBRATION_OBJECT_PATH_TEMPLATE="{calibration_id}/vowel.wav"`.
+- The comfortable-pitch DSP lives in `backend/app/services/vocal_calibration/comfortable_pitch.py` (pyin median + stability/voiced checks); the calibration repository and API are `backend/app/services/vocal_calibration/repository.py` and `backend/app/routers/calibrations.py`.
+
+No new environment variables are required for calibration; it reuses `MIT_TEMP_DIR` and the existing Supabase storage/DB credentials.
 
 ### 5. Output audio format — `backend/app/core/constants.py`
 - `AUDIO_SAMPLE_RATE_HZ = 16_000`, `AUDIO_CHANNELS = 1`, `AUDIO_SAMPLE_WIDTH_BITS = 16` — the rendered WAV contract (16 kHz mono 16-bit PCM).

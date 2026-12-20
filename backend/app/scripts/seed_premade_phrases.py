@@ -76,9 +76,24 @@ def _normalize_text(value: str) -> str:
 
 
 def _find_existing_phrase_id(text: str) -> str | None:
+    """Return an *uncalibrated* existing default phrase id, else None.
+
+    Only default seeds match here; a user-calibrated phrase (``calibration_id``
+    set) or one whose calibration was deleted (``ON DELETE SET NULL`` leaves
+    ``target_low_hz``/``target_high_hz`` set) never blocks default seeding.
+    """
+
     normalized_text = _normalize_text(text)
     client = get_supabase_client()
-    response = client.from_("phrases").select("id").eq("text", normalized_text).limit(1).execute()
+    response = (
+        client.from_("phrases")
+        .select("id")
+        .eq("text", normalized_text)
+        .is_("calibration_id", "null")
+        .is_("target_low_hz", "null")
+        .limit(1)
+        .execute()
+    )
     rows = response.data or []
     if not rows:
         return None

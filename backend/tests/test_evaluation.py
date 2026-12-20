@@ -24,6 +24,7 @@ from backend.app.services.create_sentence.syllable_stress import (
     SyllableStressService,
 )
 from backend.app.services.tts_base.tts_base import SyntheticTts
+from backend.app.services.vocal_calibration.comfortable_pitch import PitchTargets
 
 SR = 16_000
 
@@ -184,6 +185,31 @@ def test_mfcc_dtw_inserted_within_syllable_vs_inter_syllable_gaps_missed_extra_a
             continue  # insufficient/unalignable syllables are contract-defined failure
         assert scores.pronunciation_score <= perfect.pronunciation_score + 1e-6
         assert scores.prosody_score < perfect.prosody_score
+
+
+def test_pitch_scoring_transposition_invariant_with_calibrated_reference() -> None:
+    # A user who exactly matches a *calibrated* reference (98/116.54 Hz, far
+    # from the 130.8/155.6 defaults) still scores high because both contours
+    # are compared in semitones relative to the same fixed origin.
+    low, high = 98.0, 98.0 * 2 ** (3 / 12)
+    service = IntonedSynthesisService(
+        tts=SyntheticTts(),
+        stress_service=SyllableStressService(backend=HeuristicSyllabificationBackend()),
+    )
+    rendered = service.synthesize(
+        "I want water", "calibrated-eval", pitch_targets=PitchTargets(low_hz=low, high_hz=high)
+    )
+    reference, sample_rate = decode_wav_bytes(rendered.wav_bytes)
+    assert sample_rate == SR
+    metadata = PhraseReferenceMetadata(
+        reference_audio_path="phrase/ref_55bpm.wav",
+        syllable_onsets_ms=rendered.syllable_onsets_ms,
+        reference_f0_hz=rendered.reference_f0_hz,
+        syllable_count=len(rendered.syllable_onsets_ms),
+    )
+    assert rendered.reference_f0_hz == [low, high, high, low]
+    scores = evaluate(3, reference, reference, metadata)
+    assert scores.pitch_score is not None and scores.pitch_score > 90
 
 
 def test_file_pipeline_real_ffmpeg_trim_phase3_4_lead_in_post_buffer_and_phase5(

@@ -14,6 +14,8 @@ Endpoints (prefix ``/api/v1``):
 * ``POST   /phrases``
 * ``GET    /phrases``
 * ``GET    /phrases/{phrase_id}/reference-audio``
+* ``POST   /calibrations``
+* ``GET    /calibrations/{calibration_id}``
 """
 
 from __future__ import annotations
@@ -21,10 +23,12 @@ from __future__ import annotations
 from fastapi import APIRouter
 
 from .attempts import router as attempts_router
+from .calibrations import router as calibrations_router
 from .phrases import router as phrases_router
 
 router = APIRouter()
 router.include_router(attempts_router)
 router.include_router(phrases_router)
+router.include_router(calibrations_router)
 
 __all__ = ["router"]
