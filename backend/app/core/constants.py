@@ -31,6 +31,41 @@ T_BEAT_EXACT_MS: Final[float] = 60000.0 / BPM
 BEAT_TOLERANCE_MS: Final[float] = 250.0
 """On-beat tolerance window in milliseconds."""
 
+# Legato synthesis defaults (see docs/improvement.md).  BPM stays anchored at
+# 55 for stored phrases, but every timing helper below derives its values
+# from an explicit ``bpm`` parameter so tempo can be adjusted later.
+LEGATO_FILL_RATIO: Final[float] = 0.92
+"""Fraction of each beat filled by active syllable audio (90-95% target)."""
+
+MAX_VOWEL_STRETCH_RATIO: Final[float] = 4.0
+"""Hard cap on single-vowel-nucleus time-stretch to avoid metallic artifacts."""
+
+MAX_CONSONANT_STRETCH_RATIO: Final[float] = 1.25
+"""Consonants may lengthen only lightly; the vowel absorbs legato fill."""
+
+KOKORO_DEFAULT_SPEED: Final[float] = 0.7
+"""Slower native Kokoro rate so Praat legato stretching stays modest."""
+
+KOKORO_VOICE_FEMALE: Final[str] = "af_heart"
+KOKORO_VOICE_MALE: Final[str] = "am_adam"
+KOKORO_VOICE_SPLIT_HZ: Final[float] = 165.0
+"""Calibrated ``low_hz`` below this uses a male Kokoro voice; at/above female."""
+
+
+def beat_ms_for_bpm(bpm: float = BPM) -> float:
+    """Milliseconds per beat for ``bpm`` (``60000 / bpm``), validated finite."""
+
+    value = float(bpm)
+    if not math.isfinite(value) or value <= 0.0:
+        raise ValueError("bpm must be a positive finite number.")
+    return 60000.0 / value
+
+
+def beat_seconds_for_bpm(bpm: float = BPM) -> float:
+    """Seconds per beat for ``bpm``."""
+
+    return beat_ms_for_bpm(bpm) / 1000.0
+
 # Confirm without changing the required reported value.
 if round(T_BEAT_EXACT_MS, 1) != T_BEAT_MS:
     raise RuntimeError("T_BEAT_MS must equal 60000 / BPM rounded to one decimal")

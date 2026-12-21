@@ -18,7 +18,7 @@ Optional production configuration (all read from the environment)::
     KOKORO_REPO_ID=hexgrad/Kokoro-82M
     KOKORO_LANG_CODE=a               # "a" American English, "b" British
     KOKORO_DEVICE=cpu                # unset lets Kokoro auto-select
-    KOKORO_SPEED=1.0
+    KOKORO_SPEED=0.7
 
 The ``KPipeline`` is created lazily, once per process, and inference is
 serialized with a re-entrant lock.  No cloud TTS substitution is used.  If
@@ -29,6 +29,7 @@ audio is returned and there is no fallback.
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 import threading
@@ -38,7 +39,69 @@ from typing import Any, Protocol
 
 import numpy as np
 
+from ...core.constants import (
+    KOKORO_DEFAULT_SPEED,
+    KOKORO_VOICE_FEMALE,
+    KOKORO_VOICE_MALE,
+    KOKORO_VOICE_SPLIT_HZ,
+)
+
+logger = logging.getLogger(__name__)
+
 KOKORO_SAMPLE_RATE_HZ = 24_000
+DEFAULT_KOKORO_SPEED: float = KOKORO_DEFAULT_SPEED
+"""Slower native rate (0.7) so Praat legato stretching stays modest."""
+
+# Approximate native median speaking F0 per voice; used only to pick the
+# voice closest to a calibration and to log the resulting pitch shift.
+VOICE_NATIVE_F0_HZ: dict[str, float] = {
+    "af_heart": 215.0,
+    "af_bella": 205.0,
+    "af_sarah": 200.0,
+    "am_adam": 122.0,
+    "am_michael": 115.0,
+    "am_eric": 128.0,
+}
+VOICE_FEMALE = KOKORO_VOICE_FEMALE
+VOICE_MALE = KOKORO_VOICE_MALE
+VOICE_SPLIT_HZ: float = KOKORO_VOICE_SPLIT_HZ
+PITCH_SHIFT_WARN_SEMITONES: float = 6.0
+
+
+def select_kokoro_voice(low_hz: float, high_hz: float | None = None) -> str:
+    """Pick the Kokoro voice whose native F0 is closest to the calibration.
+
+    ``low_hz < 165`` -> male (``am_adam``); otherwise female (``af_heart``).
+    Logs a warning when the implied shift exceeds 6 semitones.
+    """
+
+    target = float(low_hz)
+    if not math.isfinite(target) or target <= 0:
+        raise ValueError("low_hz must be positive and finite.")
+    voice = VOICE_MALE if target < VOICE_SPLIT_HZ else VOICE_FEMALE
+    if high_hz is not None:
+        mid = math.sqrt(target * float(high_hz))
+        # Re-evaluate on the geometric mean only near the split so a
+        # boundary-straddling calibration still picks the nearer voice.
+        if abs(mid - VOICE_SPLIT_HZ) < 1.0:
+            voice = VOICE_MALE if mid < VOICE_SPLIT_HZ else VOICE_FEMALE
+    native = VOICE_NATIVE_F0_HZ.get(voice, 180.0)
+    shift = 12.0 * math.log2(target / native)
+    if abs(shift) > PITCH_SHIFT_WARN_SEMITONES:
+        logger.warning(
+            "Kokoro voice %s native F0 %.1f Hz is %.1f st from calibrated "
+            "low %.1f Hz (>6 st shift)",
+            voice,
+            native,
+            shift,
+            target,
+        )
+    return voice
+
+
+def pitch_shift_semitones(target_hz: float, voice: str) -> float:
+    native = VOICE_NATIVE_F0_HZ.get(voice, 180.0)
+    return 12.0 * math.log2(float(target_hz) / native)
 
 # Kokoro prediction durations are phoneme frames at 24 kHz (600 samples/frame).
 # Timestamps returned by KPipeline are already in seconds.
@@ -73,7 +136,9 @@ class SynthesizedSpeech:
 class BaseTts(Protocol):
     """Interface for base speech synthesis backends."""
 
-    def synthesize(self, text: str) -> SynthesizedSpeech: ...
+    def synthesize(
+        self, text: str, *, voice: str | None = None, speed: float | None = None
+    ) -> SynthesizedSpeech: ...
 
 
 def _env_value(name: str) -> str | None:
@@ -94,7 +159,7 @@ def _resolve_speed(speed: float | None) -> float:
     if raw_value is None:
         raw_value = _env_value(source)
         if raw_value is None:
-            return 1.0
+            return DEFAULT_KOKORO_SPEED
 
     try:
         value = float(raw_value)
@@ -144,7 +209,9 @@ class KokoroTts:
     ) -> None:
         self._pipeline = pipeline
 
-        resolved_voice = (voice or _env_value("KOKORO_VOICE") or "af_heart").strip()
+        env_voice = _env_value("KOKORO_VOICE")
+        self._voice_explicit = bool(voice or env_voice or voice_path or _env_value("KOKORO_VOICE_PATH"))
+        resolved_voice = (voice or env_voice or "af_heart").strip()
         if not resolved_voice:
             raise TtsUnavailableError(
                 "Kokoro voice name is empty. Set KOKORO_VOICE to a Kokoro voice "
@@ -183,6 +250,23 @@ class KokoroTts:
         """Voice name or local .pt path passed to the pipeline call."""
 
         return self._voice_path or self._voice
+
+    @property
+    def voice(self) -> str:
+        return self._voice
+
+    @property
+    def voice_explicit(self) -> bool:
+        """True when voice was pinned via argument/env (auto-select disabled)."""
+
+        return self._voice_explicit
+
+    def voice_for_targets(self, low_hz: float, high_hz: float | None = None) -> str:
+        """Auto-selected voice for a calibration unless voice was pinned."""
+
+        if self._voice_path or self._voice_explicit:
+            return self._voice_argument
+        return select_kokoro_voice(low_hz, high_hz)
 
     def _resolve_pipeline(self) -> Any:
         """Return the injected pipeline or the lazily initialised singleton."""
@@ -225,19 +309,23 @@ class KokoroTts:
             self._pipeline = pipeline
             return pipeline
 
-    def synthesize(self, text: str) -> SynthesizedSpeech:
+    def synthesize(
+        self, text: str, *, voice: str | None = None, speed: float | None = None
+    ) -> SynthesizedSpeech:
         if not isinstance(text, str) or not text.strip():
             raise TtsSynthesisError("Kokoro TTS requires non-empty text.")
 
         pipeline = self._resolve_pipeline()
+        voice_argument = self._voice_path or (voice or self._voice)
+        effective_speed = self._speed if speed is None else _resolve_speed(speed)
 
         try:
             with _KOKORO_PIPELINE_LOCK:
                 results = list(
                     pipeline(
                         text,
-                        voice=self._voice_argument,
-                        speed=self._speed,
+                        voice=voice_argument,
+                        speed=effective_speed,
                         split_pattern=None,
                     )
                 )
@@ -440,7 +528,10 @@ class SyntheticTts:
         self.base_f0_hz = float(base_f0_hz)
         self.amplitude = float(amplitude)
 
-    def synthesize(self, text: str) -> SynthesizedSpeech:
+    def synthesize(
+        self, text: str, *, voice: str | None = None, speed: float | None = None
+    ) -> SynthesizedSpeech:
+        del voice, speed  # synthetic source ignores voice/speed overrides
         from ..create_sentence.syllable_stress import SyllableStressService
 
         try:

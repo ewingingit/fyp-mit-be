@@ -67,7 +67,7 @@ class Phrase(BaseModel):
     id: str
     text: str
     question_prompt: str
-    bpm: Literal[55] = BPM
+    bpm: int = BPM
     syllables: list[Syllable]
     syllable_onsets_ms: list[float]
     reference_f0_hz: list[float]
@@ -102,6 +102,7 @@ class VocalCalibration(BaseModel):
     recording_duration_ms: float | None = None
     recording_path: str | None = None
     extractor_version: str | None = None
+    kokoro_voice: str | None = None
     created_at: str
 
 

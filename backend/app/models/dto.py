@@ -61,6 +61,8 @@ class PhraseCreate(BaseModel):
     text: str = Field(min_length=1)
     question_prompt: str | None = None
     calibration_id: str | None = None
+    bpm: float | None = Field(default=None, ge=30.0, le=200.0)
+    """Optional tempo; defaults to 55 BPM when omitted."""
 
 
 class SessionCreate(BaseModel):

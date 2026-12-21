@@ -66,6 +66,21 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
             "low=comfortable-F0 / high=+3 st targets instead of the 130.8/155.6 defaults."
         ),
     )
+    parser.add_argument(
+        "--bpm",
+        type=float,
+        action="append",
+        metavar="BPM",
+        help="Tempo(s) to render (repeatable). Default: 55. Try 45/55/75 for A/B.",
+    )
+    parser.add_argument(
+        "--calibration-matrix",
+        action="store_true",
+        help=(
+            "Render each text at low/mid/high calibrations (100/130.8/170/240 Hz) "
+            "across the requested BPMs (default just 55)."
+        ),
+    )
     return parser.parse_args(argv)
 
 
@@ -79,26 +94,34 @@ def main(argv: list[str] | None = None) -> int:
         tts=KokoroTts(),
         stress_service=SyllableStressService(),
     )
-    pitch_targets = (
-        pitch_targets_from_f0(args.comfortable_f0_hz)
-        if args.comfortable_f0_hz
-        else None
+    bpms: list[float] = list(args.bpm) if args.bpm else [55.0]
+    f0_values: list[float | None] = (
+        [100.0, 130.8, 170.0, 240.0] if args.calibration_matrix else [args.comfortable_f0_hz]
     )
 
-    for index, text in enumerate(texts):
-        audio = service.synthesize(
-            text, PREVIEW_PHRASE_ID, pitch_targets=pitch_targets
-        )
-        output_path = output_dir / f"{index:02d}_{_sanitize_filename(text)}.wav"
-        output_path.write_bytes(audio.wav_bytes)
+    index = 0
+    for bpm in bpms:
+        for f0_hz in f0_values:
+            pitch_targets = pitch_targets_from_f0(f0_hz) if f0_hz else None
+            for text in texts:
+                audio = service.synthesize(
+                    text,
+                    PREVIEW_PHRASE_ID,
+                    pitch_targets=pitch_targets,
+                    bpm=float(bpm),
+                )
+                suffix = f"_bpm{int(bpm)}" + (f"_f0{int(f0_hz)}" if f0_hz else "")
+                output_path = output_dir / f"{index:02d}_{_sanitize_filename(text)}{suffix}.wav"
+                output_path.write_bytes(audio.wav_bytes)
+                index += 1
 
-        syllables = [segment.text for segment in audio.plan.syllables]
-        print(f"text: {text}")
-        print(f"  syllables: {syllables} ({len(syllables)})")
-        print(f"  syllable_onsets_ms: {audio.syllable_onsets_ms}")
-        print(f"  reference_f0_hz: {audio.reference_f0_hz}")
-        print(f"  duration_seconds: {audio.duration_seconds:.3f}")
-        print(f"  output: {output_path}")
+                syllables = [segment.text for segment in audio.plan.syllables]
+                print(f"text: {text} bpm={bpm} f0={f0_hz} voice={audio.kokoro_voice}")
+                print(f"  syllables: {syllables} ({len(syllables)})")
+                print(f"  syllable_onsets_ms: {audio.syllable_onsets_ms}")
+                print(f"  reference_f0_hz: {audio.reference_f0_hz}")
+                print(f"  duration_seconds: {audio.duration_seconds:.3f}")
+                print(f"  output: {output_path}")
 
     return 0
 

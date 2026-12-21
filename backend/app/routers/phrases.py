@@ -28,15 +28,17 @@ from __future__ import annotations
 import json
 import math
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import Any
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, FastAPI, HTTPException, status
 from fastapi.responses import StreamingResponse
+from starlette.concurrency import run_in_threadpool
 
 from ..core.constants import (
     API_V1_PREFIX,
     AUDIO_MIME_TYPE,
+    BPM,
     DEFAULT_QUESTION_PROMPT,
     REFERENCE_OBJECT_PATH_TEMPLATE,
 )
@@ -60,7 +62,7 @@ router = APIRouter(prefix=API_V1_PREFIX)
 _MAX_PHRASE_LENGTH: int = 200
 _MAX_QUESTION_PROMPT_LENGTH: int = 500
 _MAX_SYLLABLES: int = 32
-_BPM: Literal[55] = 55
+_BPM: int = BPM
 _SYNTHESIS_ERROR_STATUS: int = 500
 _SYNTHESIS_DEPENDENCY_STATUS: int = 503
 
@@ -242,7 +244,7 @@ def _row_to_phrase(row: dict) -> Phrase:
         id=str(row.get("id") or ""),
         text=str(row.get("text") or ""),
         question_prompt=str(row.get("question_prompt") or DEFAULT_QUESTION_PROMPT),
-        bpm=_BPM,
+        bpm=int(round(float(row.get("bpm") or _BPM))),
         syllables=syllable_items,
         syllable_onsets_ms=onsets,
         reference_f0_hz=f0s,
@@ -286,6 +288,7 @@ def _insert_phrase(
     calibration_id: str | None = None,
     target_low_hz: float | None = None,
     target_high_hz: float | None = None,
+    bpm: float = _BPM,
 ) -> dict:
     """Insert a phrase row; JSONB payloads are real arrays, never JSON strings."""
 
@@ -295,7 +298,7 @@ def _insert_phrase(
         "id": reserved_id,
         "text": text,
         "question_prompt": question_prompt,
-        "bpm": _BPM,
+        "bpm": int(round(float(bpm))),
         "syllables": syllables,
         "syllable_onsets_ms": [float(value) for value in onsets],
         "reference_audio_path": object_path,
@@ -386,17 +389,63 @@ async def create_phrase_endpoint(body: PhraseCreate) -> Phrase:
             low_hz=calibration.low_hz, high_hz=calibration.high_hz
         )
 
+    bpm: float = float(body.bpm) if getattr(body, "bpm", None) is not None else float(_BPM)
+    if not math.isfinite(bpm) or bpm <= 0:
+        raise _invalid_phrase("bpm must be a positive finite number.")
+
+    # Reuse an identical calibrated render when one already exists:
+    # keyed on (text, bpm, low_hz, high_hz, calibration_id, prompt).
+    try:
+        existing = _find_phrase_by_text(text)
+    except Exception:  # noqa: BLE001 - cache miss must not sink creation
+        existing = None
+    if (
+        existing is not None
+        and existing.reference_audio_path
+        and existing.text == text
+        and existing.question_prompt == question_prompt
+        and int(round(float(existing.bpm))) == int(round(bpm))
+        and existing.calibration_id == calibration_id
+        and (
+            (pitch_targets is None and existing.target_low_hz is None)
+            or (
+                pitch_targets is not None
+                and existing.target_low_hz is not None
+                and math.isclose(existing.target_low_hz, pitch_targets.low_hz)
+                and existing.target_high_hz is not None
+                and math.isclose(existing.target_high_hz, pitch_targets.high_hz)
+            )
+        )
+    ):
+        return existing
+
     try:
         synthesis_service = IntonedSynthesisService(
             tts=get_base_tts(),
             stress_service=SyllableStressService(),
         )
-        audio = synthesis_service.synthesize(
-            text,
-            phrase_id,
-            pitch_targets=pitch_targets,
-            calibration_id=calibration_id,
-        )
+
+        def _run_synthesis() -> Any:
+            try:
+                return synthesis_service.synthesize(
+                    text,
+                    phrase_id,
+                    pitch_targets=pitch_targets,
+                    calibration_id=calibration_id,
+                    bpm=bpm,
+                )
+            except TypeError as exc:
+                if "bpm" not in str(exc) and "unexpected keyword" not in str(exc):
+                    raise
+                # Custom/stub services without a bpm parameter.
+                return synthesis_service.synthesize(
+                    text,
+                    phrase_id,
+                    pitch_targets=pitch_targets,
+                    calibration_id=calibration_id,
+                )
+
+        audio = await run_in_threadpool(_run_synthesis)
     except TtsUnavailableError as exc:
         raise _error(
             _SYNTHESIS_DEPENDENCY_STATUS,
@@ -469,6 +518,7 @@ async def create_phrase_endpoint(body: PhraseCreate) -> Phrase:
             calibration_id=calibration_id,
             target_low_hz=audio.target_low_hz,
             target_high_hz=audio.target_high_hz,
+            bpm=bpm,
         )
         merged = {**inserted, "reference_audio_path": object_path}
         phrase = _row_to_phrase(merged)

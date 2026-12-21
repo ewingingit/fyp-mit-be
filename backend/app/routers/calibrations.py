@@ -16,6 +16,7 @@ matching ``attempts.py`` (``get_repository`` / ``set_repository``).
 from __future__ import annotations
 
 import json
+import logging
 import shutil
 import threading
 from collections.abc import Mapping
@@ -52,6 +53,8 @@ from ..services.vocal_calibration.repository import (
     CalibrationRepositoryUnavailable,
     SupabaseCalibrationRepository,
 )
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix=API_V1_PREFIX)
 
@@ -212,6 +215,13 @@ async def create_calibration(
         raise invalid_audio("INVALID_AUDIO", "Recording could not be analyzed.") from exc
 
     calibration_id = str(uuid4())
+    logger.info(
+        "calibration f0_hz=%.1f low_hz=%.1f high_hz=%.1f kokoro_voice=%s",
+        result.f0_hz,
+        result.low_hz,
+        result.high_hz,
+        result.kokoro_voice,
+    )
     object_path = calibration_object_path(calibration_id)
     wav_bytes = normalized_path.read_bytes()
 

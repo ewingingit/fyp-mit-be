@@ -45,7 +45,11 @@ SILENCE_ABSOLUTE_FLOOR: Final[float] = 1e-4
 EDGE_TRIM_MS: Final[float] = 150.0
 OCTAVE_OUTLIER_SEMITONES: Final[float] = 12.0
 STABILITY_IQR_SEMITONES_MAX: Final[float] = 1.0
-MIN_VOICED_FRAMES: Final[int] = 3
+MIN_VOICED_FRAMES: Final[int] = 30
+"""~300 ms at 10 ms hop; brief clicks/noise cannot fake a calibration."""
+
+OCTAVE_CLUSTER_MIN_FRACTION: Final[float] = 0.25
+"""Share of voiced frames in a +12 st cluster that marks a bimodal track."""
 
 
 class CalibrationError(RuntimeError):
@@ -93,6 +97,7 @@ class ComfortablePitchResult:
     stability_semitones: float
     voiced_frame_count: int
     extractor_version: str = EXTRACTOR_VERSION
+    kokoro_voice: str | None = None
 
     @property
     def targets(self) -> PitchTargets:
@@ -166,6 +171,15 @@ def estimate_comfortable_pitch(
         )
 
     semitone_deviation = 12.0 * np.log2(voiced / median)
+    # Creaky voice / subharmonics: a strong secondary cluster an octave
+    # above the median means the median may be locked an octave too low.
+    octave_cluster = float(np.mean((semitone_deviation >= 10.0) & (semitone_deviation <= 14.0)))
+    if octave_cluster >= OCTAVE_CLUSTER_MIN_FRACTION:
+        raise CalibrationError(
+            "CALIBRATION_UNSTABLE",
+            "Comfortable pitch is inconsistent (possible creaky voice or octave error); "
+            "please sustain a steadier vowel.",
+        )
     stability = _iqr(semitone_deviation)
     if stability > STABILITY_IQR_SEMITONES_MAX:
         raise CalibrationError(
@@ -175,6 +189,13 @@ def estimate_comfortable_pitch(
 
     voiced_ratio = float(voiced_frame_count) / float(active_frame_count) if active_frame_count else 0.0
     targets = pitch_targets_from_f0(median)
+    kokoro_voice: str | None = None
+    try:
+        from ..tts_base.tts_base import select_kokoro_voice
+
+        kokoro_voice = select_kokoro_voice(targets.low_hz, targets.high_hz)
+    except Exception:  # noqa: BLE001 - voice selection must not sink calibration
+        kokoro_voice = None
     return ComfortablePitchResult(
         f0_hz=float(median),
         low_hz=targets.low_hz,
@@ -184,6 +205,7 @@ def estimate_comfortable_pitch(
         stability_semitones=stability,
         voiced_frame_count=voiced_frame_count,
         extractor_version=EXTRACTOR_VERSION,
+        kokoro_voice=kokoro_voice,
     )
 
 

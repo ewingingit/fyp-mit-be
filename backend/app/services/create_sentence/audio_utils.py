@@ -11,6 +11,7 @@ integer sample rate.
 from __future__ import annotations
 
 import io
+import math
 import wave
 
 import numpy as np
@@ -89,15 +90,36 @@ def silence(duration_seconds: float, sample_rate: int) -> np.ndarray:
 def resample_to_sample_rate(
     samples: np.ndarray, source_rate: int, target_rate: int
 ) -> np.ndarray:
-    """Linear-interpolation resample from ``source_rate`` to ``target_rate``."""
+    """Anti-aliased resample from ``source_rate`` to ``target_rate``.
+
+    Uses ``scipy.signal.resample_poly`` (polyphase FIR with an anti-aliasing
+    low-pass) when scipy is available, falling back to linear interpolation.
+    Output length is exactly ``round(duration * target_rate)`` samples.
+    """
 
     array = np.asarray(samples, dtype=np.float64)
     if array.size == 0 or source_rate == target_rate:
         return array.copy()
+    if source_rate <= 0 or target_rate <= 0:
+        raise ValueError("sample rates must be positive.")
     duration = array.size / source_rate
     count = max(1, round(duration * target_rate))
-    # ``linspace`` over the full source duration already maps source samples to
-    # target samples; applying ``source_rate / target_rate`` again would
-    # time-compress the audio (e.g. 24 kHz -> 16 kHz by 1.5x).
-    positions = np.linspace(0.0, float(array.size - 1), count)
-    return np.interp(positions, np.arange(float(array.size)), array).astype(np.float64)
+    divisor = math.gcd(int(source_rate), int(target_rate))
+    up = int(target_rate) // divisor
+    down = int(source_rate) // divisor
+    resampled: np.ndarray | None = None
+    try:
+        from scipy.signal import resample_poly
+
+        resampled = np.asarray(resample_poly(array, up, down), dtype=np.float64)
+    except Exception:  # noqa: BLE001 - interpolation fallback keeps pipeline usable
+        resampled = None
+    if resampled is None or resampled.size == 0:
+        positions = np.linspace(0.0, float(array.size - 1), count)
+        resampled = np.interp(positions, np.arange(float(array.size)), array)
+    resampled = np.asarray(resampled, dtype=np.float64).reshape(-1)
+    if resampled.size > count:
+        resampled = resampled[:count]
+    elif resampled.size < count:
+        resampled = np.pad(resampled, (0, count - resampled.size))
+    return resampled

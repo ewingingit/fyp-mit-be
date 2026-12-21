@@ -9,13 +9,15 @@ Implements FR-PHR-03 synthesis steps:
 4. Flatten + retarget each syllable F0 to the low/high melody targets (default
    ``F_LOW_HZ`` / ``F_HIGH_HZ``; optional calibrated ``PitchTargets`` per phrase)
    using **praat-parselmouth** (Praat Manipulation / PitchTier + overlap-add).
-5. Space syllable onsets exactly one per beat at 55 BPM
-   (``T_BEAT_MS = 1090.9``; onset i = i * T_BEAT_MS).
-6. Trim + pitch-process each syllable independently; over-long syllables are
-   gently time-compressed (pitch-preserving Praat ``Lengthen (overlap-add)``)
-   to fit inside one beat; remaining space + end are padded with silence.
-   Nothing overlaps the next syllable.  Original rendered speech is never
-   replaced with clicks/noise/silence placeholders.
+5. Space syllable onsets exactly one per beat (``bpm`` parameterized,
+   default 55 BPM; onset i = i * 60000/bpm ms).
+6. Trim + pitch-process each syllable independently with legato fill: the
+   vowel nucleus (from phoneme alignments when available, else uniform
+   fallback) is time-stretched via Praat ``Lengthen (overlap-add)`` so the
+   syllable fills ~92% of its beat, consonants stay near natural speed, and
+   only a small gap remains.  Pitch uses a shaped contour (onset glide +
+   subtle micro-variation centred on the target), not a flat tier.
+   Original rendered speech is never replaced with placeholders.
 7. Render a mono 16-bit PCM WAV.  Source sample rate is resampled to the shared
    16 kHz contract; output duration is exactly N beats; F0 + timing are verified
    against the rendered output before returning.
@@ -29,7 +31,9 @@ renderer operates in memory.
 
 from __future__ import annotations
 
+import inspect
 import itertools
+import logging
 import math
 from dataclasses import dataclass
 from dataclasses import replace as dataclass_replace
@@ -46,9 +50,15 @@ from ...core.constants import (
     DEFAULT_QUESTION_PROMPT,
     F_HIGH_HZ,
     F_LOW_HZ,
+    LEGATO_FILL_RATIO,
+    MAX_CONSONANT_STRETCH_RATIO,
+    MAX_VOWEL_STRETCH_RATIO,
     REFERENCE_OBJECT_PATH_TEMPLATE,
     T_BEAT_MS,
+    beat_ms_for_bpm,
 )
+
+logger = logging.getLogger(__name__)
 from ...models import Phrase, Syllable
 from ...supabase_client import get_supabase_client
 from ..create_sentence.audio_utils import encode_wav_bytes, resample_to_sample_rate
@@ -63,7 +73,12 @@ from ..vocal_calibration.comfortable_pitch import PitchTargets
 
 _SYNTHESIS_SAMPLE_RATE_HZ: int = AUDIO_SAMPLE_RATE_HZ
 _F0_TOLERANCE_CENTS: float = 50.0
+_F0_MEDIAN_TOLERANCE_CENTS: float = 35.0
+_MIN_CORE_F0_COVERAGE: float = 0.70
+_MIN_VOICED_COVERAGE: float = 0.20
+_VERIFY_CORE_TRIM_SECONDS: float = 0.08
 _BPM: int = BPM
+LEGATO_FILL_RATIO_VALUE: float = LEGATO_FILL_RATIO
 
 T_BEAT_SECONDS: float = T_BEAT_MS / 1000.0
 T_BEAT_S: float = T_BEAT_SECONDS  # concise alias
@@ -75,7 +90,10 @@ PITCH_CEILING_HZ: float = 500.0
 MIN_SYLLABLE_ACTIVE_SECONDS: float = 0.03
 PRAAT_MIN_ANALYSIS_SECONDS: float = 0.12
 END_OF_SYLLABLE_GAP_SECONDS: float = 0.04
-CROSS_FADE_MS: float = 20.0  # 20 ms cross-fade between syllables for smooth transitions
+CROSS_FADE_MS: float = 20.0  # raised-cosine tail fade at active syllable boundary
+CROSS_FADE_IN_MS: float = 12.0  # shorter head fade so plosive attacks stay crisp
+ONSET_GLIDE_MS: float = 60.0
+MICRO_VARIATION_CENTS: float = 8.0
 RMS_FRAME_MS: float = 10.0
 RMS_HOP_MS: float = 5.0
 SILENCE_PEAK_RATIO: float = 0.02
@@ -105,6 +123,8 @@ class IntonedPhraseAudio:
     target_low_hz: float | None = None
     target_high_hz: float | None = None
     calibration_id: str | None = None
+    bpm: float = float(BPM)
+    kokoro_voice: str | None = None
 
     @property
     def duration_seconds(self) -> float:
@@ -131,7 +151,7 @@ class IntonedPhraseAudio:
             id=self.phrase_id,
             text=text,
             question_prompt=question_prompt or DEFAULT_QUESTION_PROMPT,
-            bpm=55,
+            bpm=int(round(self.bpm)),
             syllables=syllables,
             syllable_onsets_ms=[float(onset) for onset in self.syllable_onsets_ms],
             reference_f0_hz=[float(f0) for f0 in self.reference_f0_hz],
@@ -162,23 +182,32 @@ class IntonedSynthesisService:
         *,
         pitch_targets: PitchTargets | None = None,
         calibration_id: str | None = None,
+        bpm: float = BPM,
     ) -> IntonedPhraseAudio:
         """Synthesize + verify one intoned WAV; metadata is never invented.
 
         ``pitch_targets`` defaults to ``PitchTargets(F_LOW_HZ, F_HIGH_HZ)``.
         A calibrated phrase passes its own low/high targets (and optional
-        ``calibration_id`` for traceability).
+        ``calibration_id`` for traceability). ``bpm`` parameterizes the beat
+        grid (default 55).
         """
 
         normalized_text = " ".join(text.strip().split())
         if not normalized_text:
             raise SynthesisError("Phrase text must be non-empty.")
+        try:
+            beat_ms_for_bpm(bpm)
+        except ValueError as exc:
+            raise SynthesisError(str(exc)) from exc
 
         targets = pitch_targets or PitchTargets(
             low_hz=F_LOW_HZ, high_hz=F_HIGH_HZ
         )
 
-        plan = self.stress_service.plan(normalized_text)
+        try:
+            plan = self.stress_service.plan(normalized_text, bpm=float(bpm))
+        except TypeError:
+            plan = self.stress_service.plan(normalized_text)  # custom service without bpm
         syllable_count = len(plan.syllables)
         if syllable_count == 0:
             raise SynthesisError("Phrase produced no syllables to render.")
@@ -191,27 +220,38 @@ class IntonedSynthesisService:
             )
             for segment in plan.syllables
         ]
-        onsets = syllable_onsets_ms(syllable_count)
+        onsets = syllable_onsets_ms(syllable_count, bpm=float(bpm))
         segments = [
             dataclass_replace(segment, onset_ms=onset)
             for segment, onset in zip(plan.syllables, onsets)
         ]
-        plan = SyllablePlan(text=normalized_text, words=plan.words, syllables=tuple(segments))
+        plan = SyllablePlan(
+            text=normalized_text, words=plan.words, syllables=tuple(segments), bpm=float(bpm)
+        )
 
         # Base speech is the expensive step (Kokoro model inference) and is
         # deterministic for identical text, so synthesize it exactly once and
         # only retry span extraction/rendering below.
-        base_speech = self._synthesize_base_speech(normalized_text)
+        base_speech, kokoro_voice = self._synthesize_base_speech(normalized_text, targets)
 
+        # attempt 0: phoneme vowel-aware stretch; attempt 1: energy alignment
+        # + uniform stretch; attempt 2: phoneme alignment + uniform stretch
+        # at a gentler fill (less extreme stretching).
+        attempts = [
+            {"force_energy_alignment": False, "vowel_aware": True, "fill_ratio": LEGATO_FILL_RATIO},
+            {"force_energy_alignment": True, "vowel_aware": False, "fill_ratio": LEGATO_FILL_RATIO},
+            {"force_energy_alignment": False, "vowel_aware": False, "fill_ratio": 0.85},
+        ]
         last_error: SynthesisError | None = None
-        for attempt in range(3):
+        for attempt, cfg in enumerate(attempts):
             try:
                 samples = _render_intoned_samples(
                     base_speech,
                     plan,
                     onsets,
                     f0_values,
-                    force_energy_alignment=(attempt == 1),
+                    bpm=float(bpm),
+                    **cfg,
                 )
                 verify_rendered_phrase(
                     samples=samples,
@@ -220,6 +260,7 @@ class IntonedSynthesisService:
                     syllable_onsets_ms=onsets,
                     reference_f0_hz=f0_values,
                     pitch_targets=targets,
+                    bpm=float(bpm),
                 )
                 break
             except SynthesisDependencyError:
@@ -251,11 +292,47 @@ class IntonedSynthesisService:
             target_low_hz=targets.low_hz if pitch_targets is not None else None,
             target_high_hz=targets.high_hz if pitch_targets is not None else None,
             calibration_id=calibration_id,
+            bpm=float(bpm),
+            kokoro_voice=kokoro_voice,
         )
 
-    def _synthesize_base_speech(self, text: str) -> SynthesizedSpeech:
+    def _synthesize_base_speech(
+        self, text: str, targets: PitchTargets | None = None
+    ) -> tuple[SynthesizedSpeech, str | None]:
+        voice: str | None = None
+        if targets is not None:
+            voice_for = getattr(self.tts, "voice_for_targets", None)
+            if callable(voice_for):
+                try:
+                    voice = str(voice_for(targets.low_hz, targets.high_hz))
+                except Exception:  # noqa: BLE001 - selection must not sink synthesis
+                    voice = None
+            if voice is None:
+                try:
+                    from ..tts_base.tts_base import select_kokoro_voice
+
+                    voice = select_kokoro_voice(targets.low_hz, targets.high_hz)
+                except Exception:  # noqa: BLE001
+                    voice = None
+            if voice is not None:
+                try:
+                    from ..tts_base.tts_base import pitch_shift_semitones
+
+                    logger.info(
+                        "intoned synthesis voice=%s low_hz=%.1f shift_st=%.2f",
+                        voice,
+                        targets.low_hz,
+                        pitch_shift_semitones(targets.low_hz, voice),
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
         try:
-            speech = self.tts.synthesize(text)
+            params = inspect.signature(self.tts.synthesize).parameters
+            if voice is not None and "voice" in params:
+                speech = self.tts.synthesize(text, voice=voice)
+            else:
+                speech = self.tts.synthesize(text)
+                voice = voice if voice is not None else getattr(self.tts, "voice", None)
         except TtsUnavailableError as exc:
             raise SynthesisDependencyError(str(exc)) from exc
         except SynthesisDependencyError:
@@ -265,7 +342,7 @@ class IntonedSynthesisService:
 
         if speech.samples is None:
             raise SynthesisError("Base speech synthesis produced no samples.")
-        return speech
+        return speech, (str(voice) if voice else None)
 
 
 def _render_intoned_samples(
@@ -274,8 +351,11 @@ def _render_intoned_samples(
     onsets: list[float],
     f0_values: list[float],
     force_energy_alignment: bool = False,
+    bpm: float = BPM,
+    vowel_aware: bool = True,
+    fill_ratio: float = LEGATO_FILL_RATIO,
 ) -> np.ndarray:
-    """Render per-syllable pitch retargeting onto an exact N-beat silence grid."""
+    """Render legato syllables onto an exact N-beat grid at ``bpm``."""
 
     source_samples = np.asarray(base_speech.samples, dtype=np.float64).reshape(-1)
     source_rate = int(base_speech.sample_rate or _SYNTHESIS_SAMPLE_RATE_HZ)
@@ -306,6 +386,7 @@ def _render_intoned_samples(
         raise SynthesisError("Base speech synthesis contained no syllable-active audio.")
 
     alignment_spans = None
+    vowel_spans: list[tuple[int, int]] | None = None
     if not force_energy_alignment:
         alignment_spans = _extract_spans_from_phoneme_alignments(
             base_speech,
@@ -316,6 +397,13 @@ def _render_intoned_samples(
             syllable_count=syllable_count,
             trimmed_sample_count=audio.size,
         )
+        if alignment_spans is not None and vowel_aware:
+            vowel_spans = _extract_vowel_spans_from_phoneme_alignments(
+                base_speech,
+                source_rate=source_rate,
+                target_rate=sample_rate,
+                syllable_count=syllable_count,
+            )
     spans = alignment_spans
     if spans is not None:
         # Never trust phonetic alignment claims when the corresponding rendered
@@ -330,12 +418,19 @@ def _render_intoned_samples(
         spans = extract_syllable_spans(audio, sample_rate, syllable_count)
 
     sr_float = float(sample_rate)
-    total_ms = syllable_count * T_BEAT_MS
+    try:
+        beat_ms = float(T_BEAT_MS) if float(bpm) == float(BPM) else beat_ms_for_bpm(bpm)
+    except ValueError as exc:
+        raise SynthesisError(str(exc)) from exc
+    beat_seconds = beat_ms / 1000.0
+    total_ms = syllable_count * beat_ms
     total_samples = max(1, round((total_ms / 1000.0) * sr_float))
     rendered = np.zeros(total_samples, dtype=np.float64)
     slot_onsets = [round((onset_ms / 1000.0) * sr_float) for onset_ms in onsets]
     slot_ends = slot_onsets[1:] + [total_samples]
 
+    processed_list: list[np.ndarray] = []
+    placements: list[tuple[int, int]] = []
     for index, ((span_start, span_end), onset_ms, target_f0) in enumerate(zip(spans, onsets, f0_values)):
         slot_start = slot_onsets[index]
         slot_end = slot_ends[index] if index < len(slot_ends) else total_samples
@@ -347,24 +442,35 @@ def _render_intoned_samples(
             raise SynthesisError("No rendered samples remain for a syllable slot.")
 
         raw_segment = audio[span_start:span_end].copy()
+        trim_start_rel, trim_end_rel = _active_bounds(raw_segment)
         segment = _trim_silence(raw_segment, sample_rate)
         if segment.size == 0:
             raise SynthesisError(f"Syllable {index} has no voiced/renderable audio after alignment.")
 
-        reserve_samples = min(
-            round(END_OF_SYLLABLE_GAP_SECONDS * sr_float),
-            max(0, available_samples // 8),
+        available_seconds = available_samples / sr_float
+        target_duration = max(
+            MIN_SYLLABLE_ACTIVE_SECONDS, min(available_seconds, beat_seconds * float(fill_ratio))
         )
-        max_duration = max(
-            MIN_SYLLABLE_ACTIVE_SECONDS,
-            (available_samples - reserve_samples) / sr_float,
-        )
-        max_duration = min(max_duration, available_samples / sr_float)
+        # Vowel nucleus span relative to the trimmed segment, when known.
+        vowel_span_seconds: tuple[float, float] | None = None
+        if vowel_spans is not None and index < len(vowel_spans):
+            v_start, v_end = vowel_spans[index]
+            rel_start = (v_start - span_start - trim_start_rel) / sr_float
+            rel_end = (v_end - span_start - trim_start_rel) / sr_float
+            seg_dur = segment.size / sr_float
+            rel_start = max(0.0, min(rel_start, seg_dur))
+            rel_end = max(rel_start, min(rel_end, seg_dur))
+            if rel_end > rel_start:
+                vowel_span_seconds = (rel_start, rel_end)
+            _ = trim_end_rel
         processed = render_retargeted_syllable(
             segment,
             sample_rate=sample_rate,
             target_f0_hz=float(target_f0),
-            max_duration_seconds=max_duration,
+            max_duration_seconds=target_duration,
+            target_duration_seconds=target_duration,
+            previous_f0_hz=(float(f0_values[index - 1]) if index > 0 else None),
+            vowel_span_seconds=vowel_span_seconds,
         )
         if processed.size == 0:
             raise SynthesisError(f"Syllable {index} rendered no samples.")
@@ -372,35 +478,52 @@ def _render_intoned_samples(
             raise SynthesisError(
                 f"Syllable {index} could not fit inside one beat without overlapping; refusing truncated output."
             )
+        processed_list.append(processed)
+        placements.append((slot_start, slot_start + processed.size))
 
-        placement_end = slot_start + processed.size
+    # Smooth RMS matching toward the median syllable RMS (capped gains), so
+    # soft unstressed syllables do not jump relative to stressed ones.
+    if len(processed_list) > 1:
+        rms_values = [
+            float(np.sqrt(np.mean(p * p))) if p.size else 0.0 for p in processed_list
+        ]
+        positive = sorted(r for r in rms_values if r > 1e-9)
+        if positive:
+            median_rms = positive[len(positive) // 2]
+            adjusted: list[np.ndarray] = []
+            for proc, rms in zip(processed_list, rms_values):
+                if rms > 1e-9 and median_rms > 1e-9:
+                    gain = float(np.clip(median_rms / rms, 0.5, 2.0))
+                    pk = float(np.max(np.abs(proc))) * gain
+                    if pk > 0.98:
+                        gain *= 0.98 / pk
+                    adjusted.append(proc * gain)
+                else:
+                    adjusted.append(proc)
+            processed_list = adjusted
+            placements = [(s, s + p.size) for (s, _), p in zip(placements, processed_list)]
+
+    for (slot_start, placement_end), processed in zip(placements, processed_list):
         rendered[slot_start:placement_end] = processed
 
-    # Apply fade-envelopes at syllable boundaries for smoother transitions.
-    # Each syllable fade-out overlaps with the next syllable's fade-in,
-    # creating a smooth cross-fade while keeping the total duration exactly N beats.
-    _CROSS_FADE_MS = CROSS_FADE_MS
+    # Raised-cosine (Hann) fades at the *actual active* syllable boundaries:
+    # tail of syllable i and (shorter) head of syllable i+1, preserving the
+    # beat onsets themselves.
     for i in range(syllable_count - 1):
-        # boundary between syllable i and i+1 is at onsets[i+1]
-        boundary_ms = onsets[i + 1]
-        boundary_sample = int(boundary_ms * sample_rate / 1000.0)
-        fade_samples = max(1, int(_CROSS_FADE_MS * sample_rate / 1000.0))
-
-        # Fade-out the last fade_samples of the left (current) syllable
-        left_start = max(0, boundary_sample - fade_samples)
-        left_end = boundary_sample
-        if left_end > left_start:
-            left_region = rendered[left_start:left_end]
-            left_fade = np.linspace(1.0, 0.0, len(left_region))
-            rendered[left_start:left_end] = left_region * left_fade
-
-        # Fade-in the first fade_samples of the right (next) syllable
-        right_start = boundary_sample
-        right_end = min(total_samples, boundary_sample + fade_samples)
-        if right_end > right_start:
-            right_region = rendered[right_start:right_end]
-            right_fade = np.linspace(0.0, 1.0, len(right_region))
-            rendered[right_start:right_end] = right_region * right_fade
+        prev_end = placements[i][1]
+        next_start = placements[i + 1][0]
+        fade_out = min(prev_end - placements[i][0], max(1, int(CROSS_FADE_MS * sample_rate / 1000.0)))
+        if fade_out > 1:
+            window = 0.5 + 0.5 * np.cos(np.linspace(0.0, np.pi, fade_out))
+            rendered[prev_end - fade_out : prev_end] *= window
+        fade_in = min(
+            placements[i + 1][1] - next_start,
+            max(1, int(CROSS_FADE_IN_MS * sample_rate / 1000.0)),
+        )
+        if fade_in > 1:
+            window = 0.5 - 0.5 * np.cos(np.linspace(0.0, np.pi, fade_in))
+            rendered[next_start : next_start + fade_in] *= window
+    _ = END_OF_SYLLABLE_GAP_SECONDS
 
     peak = float(np.max(np.abs(rendered))) if rendered.size else 0.0
     if peak <= SILENCE_ABSOLUTE_FLOOR:
@@ -417,15 +540,19 @@ def render_retargeted_syllable(
     sample_rate: int,
     target_f0_hz: float,
     max_duration_seconds: float | None = None,
+    *,
+    target_duration_seconds: float | None = None,
+    previous_f0_hz: float | None = None,
+    vowel_span_seconds: tuple[float, float] | None = None,
 ) -> np.ndarray:
-    """Pitch-flatten + retarget one syllable, optionally pitch-preserving fit.
+    """Pitch-retarget one syllable with legato time-stretching.
 
-    ``target_f0_hz`` may be any positive finite target within the analysis range
-    ``[PITCH_FLOOR_HZ, PITCH_CEILING_HZ]``; production rendering uses the phrase's
-    low/high melody targets (defaults or calibrated), while synthetic Praat tests
-    may use any positive target.  A clear error is raised if praat-parselmouth is
-    unavailable or no usable source syllable exists; no fabricated output is
-    returned.
+    Desired duration is ``target_duration_seconds`` when given, else
+    ``max_duration_seconds`` (fill the available slot), else unchanged.
+    With ``vowel_span_seconds`` only the vowel nucleus is stretched
+    (consonants capped at ``MAX_CONSONANT_STRETCH_RATIO``, vowel capped at
+    ``MAX_VOWEL_STRETCH_RATIO``); otherwise the whole syllable is stretched
+    uniformly. Over-long syllables are compressed to fit.
     """
 
     samples = np.asarray(segment, dtype=np.float64).reshape(-1)
@@ -464,34 +591,48 @@ def render_retargeted_syllable(
         pad_right = min_samples - samples.size - pad_left
         samples = np.pad(samples, (pad_left, pad_right))
 
+    # Desired active duration: explicit target wins, else fill max slot.
+    desired_duration: float | None = None
+    if target_duration_seconds is not None:
+        desired_duration = max(0.001, float(target_duration_seconds))
+        if max_duration_seconds is not None:
+            desired_duration = min(desired_duration, max(0.001, float(max_duration_seconds)))
+    elif max_duration_seconds is not None:
+        desired_duration = max(0.001, float(max_duration_seconds))
+
     try:
         sound = parselmouth.Sound(samples, sampling_frequency=float(sample_rate), start_time=0.0)
         original_duration = float(sound.duration)
-        if max_duration_seconds is not None:
-            max_duration = max(0.001, float(max_duration_seconds))
-            if original_duration > max_duration:
-                compression_factor = max_duration / original_duration
-                if compression_factor <= 0.0:
-                    raise SynthesisError("Cannot compress syllable into available beat space.")
+        if desired_duration is not None and original_duration > 0.0:
+            if original_duration > desired_duration:
+                # Compress (uniform) to fit the slot.
                 sound = call(
                     sound,
                     "Lengthen (overlap-add)",
                     PITCH_FLOOR_HZ,
                     PITCH_CEILING_HZ,
-                    compression_factor,
+                    desired_duration / original_duration,
                 )
-                # Praat can round upward; a tiny second adjustment is preferable
-                # to overlapping the next syllable.
-                if float(sound.duration) > max_duration:
+                if float(sound.duration) > desired_duration:
                     sound = call(
                         sound,
                         "Lengthen (overlap-add)",
                         PITCH_FLOOR_HZ,
                         PITCH_CEILING_HZ,
-                        max(0.01, (max_duration / float(sound.duration)) * 0.98),
+                        max(0.01, (desired_duration / float(sound.duration)) * 0.98),
                     )
+            elif original_duration < desired_duration:
+                sound = _praat_stretch_to_duration(
+                    sound,
+                    samples,
+                    sample_rate,
+                    desired_duration,
+                    vowel_span_seconds,
+                    parselmouth,
+                    call,
+                )
 
-        sound = _praat_retarget_constant_f0(sound, target_f0_hz, call)
+        sound = _praat_retarget_shaped_f0(sound, target_f0_hz, call, previous_f0_hz=previous_f0_hz)
     except SynthesisError:
         raise
     except SynthesisDependencyError:
@@ -516,23 +657,151 @@ def render_retargeted_syllable(
     return rendered
 
 
-def _praat_retarget_constant_f0(sound: Any, target_f0_hz: float, call: Any) -> Any:
-    """Replace a Praat PitchTier with a constant target contour."""
+def _praat_lengthen(sound: Any, factor: float, call: Any) -> Any:
+    if factor == 1.0 or float(sound.duration) <= 0.0:
+        return sound
+    return call(
+        sound,
+        "Lengthen (overlap-add)",
+        PITCH_FLOOR_HZ,
+        PITCH_CEILING_HZ,
+        float(factor),
+    )
+
+
+def _praat_stretch_to_duration(
+    sound: Any,
+    samples: np.ndarray,
+    sample_rate: int,
+    desired_duration: float,
+    vowel_span_seconds: tuple[float, float] | None,
+    parselmouth: Any,
+    call: Any,
+) -> Any:
+    """Stretch a Praat Sound to ``desired_duration`` (vowel-aware if given)."""
+
+    original_duration = float(sound.duration)
+    if original_duration <= 0.0 or desired_duration <= original_duration:
+        return sound
+    # Vowel-aware path: stretch only the nucleus, consonants near-natural.
+    if vowel_span_seconds is not None:
+        vs, ve = float(vowel_span_seconds[0]), float(vowel_span_seconds[1])
+        if 0.0 <= vs < ve <= original_duration + 0.05 and (ve - vs) >= 0.02:
+            s_idx = max(0, min(samples.size, round(vs * sample_rate)))
+            e_idx = max(s_idx, min(samples.size, round(ve * sample_rate)))
+            onset = samples[:s_idx]
+            vowel = samples[s_idx:e_idx]
+            coda = samples[e_idx:]
+            consonant_dur = (onset.size + coda.size) / float(sample_rate)
+            vowel_dur = vowel.size / float(sample_rate)
+            if vowel_dur > 0.0:
+                cons_factor = 1.15 if consonant_dur > 0.0 else 1.0
+                cons_factor = min(cons_factor, MAX_CONSONANT_STRETCH_RATIO)
+                vowel_needed = desired_duration - consonant_dur * cons_factor
+                vowel_factor = vowel_needed / vowel_dur if vowel_needed > 0 else 1.0
+                vowel_factor = float(np.clip(vowel_factor, 1.0, MAX_VOWEL_STRETCH_RATIO))
+                parts: list[np.ndarray] = []
+                for part, factor in (
+                    (onset, cons_factor),
+                    (vowel, vowel_factor),
+                    (coda, cons_factor),
+                ):
+                    if part.size == 0:
+                        continue
+                    ps = parselmouth.Sound(
+                        part, sampling_frequency=float(sample_rate), start_time=0.0
+                    )
+                    ps = _praat_lengthen(ps, factor, call)
+                    parts.append(
+                        np.asarray(ps.values, dtype=np.float64).reshape(ps.values.shape[0], -1)[0].copy()
+                    )
+                joined = _join_with_crossfade(parts, sample_rate)
+                if joined.size > 0:
+                    return parselmouth.Sound(
+                        joined, sampling_frequency=float(sample_rate), start_time=0.0
+                    )
+    # Uniform fallback, capped to limit metallic artifacts.
+    factor = float(np.clip(desired_duration / original_duration, 1.0, MAX_VOWEL_STRETCH_RATIO))
+    return _praat_lengthen(sound, factor, call)
+
+
+def _join_with_crossfade(parts: list[np.ndarray], sample_rate: int) -> np.ndarray:
+    """Concatenate stretched parts with a short Hann cross-fade at joins."""
+
+    if not parts:
+        return np.zeros(0, dtype=np.float64)
+    if len(parts) == 1:
+        return parts[0].copy()
+    fade = max(1, min(120, int(0.005 * sample_rate)))
+    joined = parts[0].copy()
+    window_out = 0.5 + 0.5 * np.cos(np.linspace(0.0, np.pi, fade))
+    window_in = 0.5 - 0.5 * np.cos(np.linspace(0.0, np.pi, fade))
+    for part in parts[1:]:
+        if joined.size >= fade and part.size >= fade:
+            overlap = joined[-fade:] * window_out + part[:fade] * window_in
+            joined = np.concatenate([joined[:-fade], overlap, part[fade:]])
+        else:
+            joined = np.concatenate([joined, part])
+    return joined
+
+
+def _praat_retarget_shaped_f0(
+    sound: Any,
+    target_f0_hz: float,
+    call: Any,
+    previous_f0_hz: float | None = None,
+) -> Any:
+    """Shaped PitchTier: glide onto target, steady state centred on target.
+
+    First ~60 ms ramps from the previous syllable pitch (or -50 cents for
+    phrase-initial) onto ``target_f0_hz``; steady state adds only +-8 cents
+    slow micro-variation, well inside the 50-cent verification tolerance.
+    """
 
     duration = float(sound.duration)
     if duration <= 0.0:
         raise SynthesisError("Cannot retarget an empty Praat sound.")
+    target = float(target_f0_hz)
     epsilon = min(0.01, max(0.001, duration / 4.0))
     end_time = max(epsilon, duration - epsilon)
+    glide = min(ONSET_GLIDE_MS / 1000.0, max(0.0, (duration - 2 * epsilon) / 3.0))
+    if previous_f0_hz is not None and np.isfinite(previous_f0_hz) and previous_f0_hz > 0:
+        start_hz = float(previous_f0_hz)
+    else:
+        start_hz = target * (2.0 ** (-50.0 / 1200.0))
+    def _clamp_hz(hz: float) -> float:
+        return float(np.clip(hz, PITCH_FLOOR_HZ * 0.9, PITCH_CEILING_HZ))
+
+    points: list[tuple[float, float]] = [(epsilon, _clamp_hz(start_hz))]
+    glide_end = epsilon + glide
+    if glide_end < end_time:
+        points.append((glide_end, target))
+        if duration > 0.5:
+            points.append((duration * 0.4, _clamp_hz(target * (2.0 ** (MICRO_VARIATION_CENTS / 1200.0)))))
+            points.append((duration * 0.7, _clamp_hz(target * (2.0 ** (-MICRO_VARIATION_CENTS / 1200.0)))))
+    points.append((end_time, target))
+    # Ensure strictly increasing times.
+    deduped: list[tuple[float, float]] = []
+    for t, hz in points:
+        if deduped and t <= deduped[-1][0]:
+            continue
+        deduped.append((t, hz))
+    if not deduped:
+        deduped = [(epsilon, target)]
 
     manipulation = call(sound, "To Manipulation", 0.01, PITCH_FLOOR_HZ, PITCH_CEILING_HZ)
     pitch_tier = call(manipulation, "Extract pitch tier")
     call(pitch_tier, "Remove points between", 0.0, duration)
-    call(pitch_tier, "Add point", epsilon, float(target_f0_hz))
-    if end_time > epsilon:
-        call(pitch_tier, "Add point", end_time, float(target_f0_hz))
+    for t, hz in deduped:
+        call(pitch_tier, "Add point", float(t), float(hz))
     call([pitch_tier, manipulation], "Replace pitch tier")
     return call(manipulation, "Get resynthesis (overlap-add)")
+
+
+def _praat_retarget_constant_f0(sound: Any, target_f0_hz: float, call: Any) -> Any:
+    """Backwards-compatible alias: constant target via the shaped contour."""
+
+    return _praat_retarget_shaped_f0(sound, target_f0_hz, call, previous_f0_hz=None)
 
 
 def _object_int(value: object, default: int = 0) -> int:
@@ -549,37 +818,28 @@ def _object_int(value: object, default: int = 0) -> int:
     raise ValueError("Alignment sample counts must be integers.")
 
 
-def _extract_spans_from_phoneme_alignments(
-    base_speech: SynthesizedSpeech,
-    sample_count: int,
-    source_rate: int,
-    target_rate: int,
-    trim_start: int,
-    syllable_count: int,
-    trimmed_sample_count: int,
-) -> list[tuple[int, int]] | None:
-    """Use base TTS phoneme/audio alignment when it proves N vowel nuclei."""
+def _vowel_groups_from_alignments(
+    base_speech: SynthesizedSpeech, source_rate: int, target_rate: int
+) -> list[list[int]] | None:
+    """Parse phoneme alignments into vowel-nucleus groups at target rate."""
 
     raw_alignments = base_speech.phoneme_alignments or ()
-    if not raw_alignments or sample_count <= 0 or source_rate <= 0 or target_rate <= 0:
+    if not raw_alignments or source_rate <= 0 or target_rate <= 0:
         return None
-
     scale = float(target_rate) / float(source_rate)
     cursor_source = 0
     vowel_groups: list[list[int]] = []
     current: list[int] | None = None
-
     for raw in raw_alignments:
         if not isinstance(raw, dict):
             return None
         name = str(raw.get("phoneme", ""))
         num_samples = _object_int(raw.get("num_samples", 0), 0)
-        start_value = raw.get("start_sample", cursor_source)
-        start_source = _object_int(start_value, cursor_source)
-        end_value = raw.get("end_sample", start_source + num_samples)
-        end_source = _object_int(end_value, start_source + num_samples)
+        start_source = _object_int(raw.get("start_sample", cursor_source), cursor_source)
+        end_source = _object_int(
+            raw.get("end_sample", start_source + num_samples), start_source + num_samples
+        )
         cursor_source = end_source
-
         start_target = round(start_source * scale)
         end_target = round(end_source * scale)
         stripped_name = name.strip()
@@ -602,8 +862,40 @@ def _extract_spans_from_phoneme_alignments(
                 current = None
     if current is not None:
         vowel_groups.append(current)
+    return vowel_groups
 
-    if len(vowel_groups) != syllable_count:
+
+def _extract_vowel_spans_from_phoneme_alignments(
+    base_speech: SynthesizedSpeech,
+    *,
+    source_rate: int,
+    target_rate: int,
+    syllable_count: int,
+) -> list[tuple[int, int]] | None:
+    """Vowel-nucleus spans (target-rate samples) proving N syllables."""
+
+    groups = _vowel_groups_from_alignments(base_speech, source_rate, target_rate)
+    if groups is None or len(groups) != syllable_count:
+        return None
+    spans = [(int(s), int(e)) for s, e in groups if e > s]
+    return spans if len(spans) == syllable_count else None
+
+
+def _extract_spans_from_phoneme_alignments(
+    base_speech: SynthesizedSpeech,
+    sample_count: int,
+    source_rate: int,
+    target_rate: int,
+    trim_start: int,
+    syllable_count: int,
+    trimmed_sample_count: int,
+) -> list[tuple[int, int]] | None:
+    """Use base TTS phoneme/audio alignment when it proves N vowel nuclei."""
+
+    if sample_count <= 0:
+        return None
+    vowel_groups = _vowel_groups_from_alignments(base_speech, source_rate, target_rate)
+    if vowel_groups is None or len(vowel_groups) != syllable_count:
         return None
 
     boundaries = [0]
@@ -879,6 +1171,22 @@ def _trim_outer_silence(samples: np.ndarray, sample_rate: int) -> np.ndarray:
     return audio[start:end].copy()
 
 
+def _active_bounds(samples: np.ndarray) -> tuple[int, int]:
+    """Active [start,end) bounds using the same rule as ``_trim_silence``."""
+
+    audio = np.asarray(samples, dtype=np.float64).reshape(-1)
+    if audio.size == 0:
+        return (0, 0)
+    peak = float(np.max(np.abs(audio)))
+    if peak <= SILENCE_ABSOLUTE_FLOOR:
+        return (0, 0)
+    threshold = max(SILENCE_ABSOLUTE_FLOOR, peak * SILENCE_PEAK_RATIO)
+    active = np.where(np.abs(audio) > threshold)[0]
+    if active.size == 0:
+        return (0, 0)
+    return (int(active[0]), int(active[-1]) + 1)
+
+
 def _trim_silence(
     samples: np.ndarray,
     sample_rate: int,
@@ -896,6 +1204,31 @@ def _trim_silence(
     if active.size == 0:
         return np.zeros(0, dtype=np.float64)
     return audio[int(active[0]) : int(active[-1]) + 1].copy()
+
+
+def _f0_frames_in_window(
+    sound: Any, start_seconds: float, end_seconds: float
+) -> list[tuple[float, float]]:
+    """Voiced (time, Hz) frames in a window via Praat pitch analysis."""
+
+    pitch = sound.to_pitch_ac(
+        time_step=0.01,
+        pitch_floor=PITCH_FLOOR_HZ,
+        pitch_ceiling=PITCH_CEILING_HZ,
+    )
+    frames = pitch.get_number_of_frames()
+    result: list[tuple[float, float]] = []
+    for frame_number in range(1, frames + 1):
+        frame_time = float(pitch.get_time_from_frame_number(frame_number))
+        if frame_time < start_seconds - 1e-6 or frame_time >= end_seconds - 1e-6:
+            continue
+        value = pitch.get_value_at_time(frame_time)
+        if value is None:
+            continue
+        frequency = float(value)
+        if frequency > 0.0 and np.isfinite(frequency):
+            result.append((frame_time, frequency))
+    return result
 
 
 def _f0_values_in_window(sound: Any, start_seconds: float, end_seconds: float) -> list[float]:
@@ -945,6 +1278,7 @@ def verify_rendered_phrase(
     reference_f0_hz: list[float],
     f0_tolerance_cents: float = _F0_TOLERANCE_CENTS,
     pitch_targets: PitchTargets | None = None,
+    bpm: float = BPM,
 ) -> None:
     """Verify rendered timing + sampled per-syllable F0 + no overlaps.
 
@@ -966,7 +1300,12 @@ def verify_rendered_phrase(
     if len(syllable_onsets_ms) != syllable_count or len(reference_f0_hz) != syllable_count:
         raise SynthesisError("Rendered phrase metadata counts do not match syllable count.")
 
-    expected_onsets = [round(i * T_BEAT_MS, 1) for i in range(syllable_count)]
+    try:
+        beat_ms = float(T_BEAT_MS) if float(bpm) == float(BPM) else beat_ms_for_bpm(bpm)
+    except ValueError as exc:
+        raise SynthesisError(str(exc)) from exc
+    beat_seconds = beat_ms / 1000.0
+    expected_onsets = [round(i * beat_ms, 1) for i in range(syllable_count)]
     for index, onset_ms in enumerate(syllable_onsets_ms):
         if abs(float(onset_ms) - expected_onsets[index]) > 0.05:
             raise SynthesisError(f"Syllable {index} onset {onset_ms} ms is not on the required beat grid.")
@@ -975,12 +1314,14 @@ def verify_rendered_phrase(
         spacing = (
             float(onset_ms) - float(syllable_onsets_ms[index - 1])
             if index > 0
-            else T_BEAT_MS
+            else beat_ms
         )
-        if index > 0 and abs(spacing - T_BEAT_MS) > 0.05:
+        # Onsets are rounded to 0.1 ms, so consecutive spacing can deviate
+        # by up to ~0.1 ms from the exact beat at non-55 tempos.
+        if index > 0 and abs(spacing - beat_ms) > 0.15:
             raise SynthesisError(f"Syllable {index} onset spacing {spacing} ms is not one beat.")
 
-    expected_duration = syllable_count * T_BEAT_SECONDS
+    expected_duration = syllable_count * beat_seconds
     actual_duration = rendered.size / float(sample_rate)
     if abs(actual_duration - expected_duration) > max(1.0 / sample_rate, expected_duration * 0.002):
         raise SynthesisError(
@@ -995,16 +1336,26 @@ def verify_rendered_phrase(
     sound = parselmouth.Sound(rendered, sampling_frequency=float(sample_rate), start_time=0.0)
     for index, onset_ms in enumerate(syllable_onsets_ms):
         start_seconds = float(onset_ms) / 1000.0
-        end_seconds = start_seconds + T_BEAT_SECONDS
+        end_seconds = start_seconds + beat_seconds
         slot_start = round(start_seconds * sample_rate)
         slot_end = min(rendered.size, round(end_seconds * sample_rate))
         slot = rendered[slot_start:slot_end]
         if slot.size == 0 or float(np.max(np.abs(slot))) <= SILENCE_ABSOLUTE_FLOOR:
             raise SynthesisError(f"Rendered syllable {index} slot contains no speech.")
 
-        f0_values = _f0_values_in_window(sound, start_seconds, end_seconds)
+        frames = _f0_frames_in_window(sound, start_seconds, end_seconds)
+        f0_values = [value for _, value in frames]
         if not f0_values:
             raise SynthesisError(f"Rendered syllable {index} has no measurable voiced F0.")
+        # Voiced coverage: frames are ~10 ms apart; require a legato-like
+        # minimum so choppy/short renders are flagged.
+        expected_frames = max(1.0, beat_seconds / 0.01)
+        voiced_coverage = len(f0_values) / expected_frames
+        if voiced_coverage < _MIN_VOICED_COVERAGE:
+            raise SynthesisError(
+                f"Rendered syllable {index} voiced coverage {voiced_coverage:.2f} "
+                f"below legato minimum {_MIN_VOICED_COVERAGE:.2f}."
+            )
         target = float(reference_f0_hz[index])
         allowed = {pitch_targets.low_hz, pitch_targets.high_hz} if pitch_targets else {F_LOW_HZ, F_HIGH_HZ}
         if not (math.isfinite(target) and PITCH_FLOOR_HZ <= target <= PITCH_CEILING_HZ):
@@ -1014,23 +1365,26 @@ def verify_rendered_phrase(
                 f"Rendered syllable {index} target F0 {target} is not in the allowed melody set."
             )
 
-        # Voiceless consonant frames at syllable edges cannot carry F0; verify
-        # actual voiced frames at the syllable's target pitch rather than
-        # averaging consonant pitch artifacts or requiring every frame to match.
-        # Cents-based tolerance keeps verification equally strict across low and
-        # high calibrated targets (a fixed 5 Hz is loose at 65 Hz and tight at
-        # ~392 Hz).
-        near_target = [
-            value
-            for value in f0_values
-            if abs(_cents_difference(value, target)) <= f0_tolerance_cents
-        ]
-        if not near_target:
-            measured_values = sorted(f0_values)
-            measured = measured_values[len(measured_values) // 2]
+        # Strengthened verification: steady-state core (excluding the onset
+        # glide / offset edges) must have median within +-35 cents and at
+        # least 70% of core voiced frames within the cents tolerance.
+        trim = min(_VERIFY_CORE_TRIM_SECONDS, beat_seconds * 0.2)
+        core = [v for t, v in frames if start_seconds + trim <= t < end_seconds - trim]
+        core_values = core if core else f0_values
+        sorted_core = sorted(core_values)
+        median_hz = sorted_core[len(sorted_core) // 2]
+        if abs(_cents_difference(median_hz, target)) > _F0_MEDIAN_TOLERANCE_CENTS:
             raise SynthesisError(
-                f"Intoned F0 verification failed for syllable {index}: measured {measured} Hz, "
-                f"expected {target} Hz."
+                f"Intoned F0 verification failed for syllable {index}: median {median_hz} Hz, "
+                f"expected {target} Hz (>{_F0_MEDIAN_TOLERANCE_CENTS} cents off)."
+            )
+        near = sum(
+            1 for v in core_values if abs(_cents_difference(v, target)) <= f0_tolerance_cents
+        )
+        if near / len(core_values) < _MIN_CORE_F0_COVERAGE:
+            raise SynthesisError(
+                f"Intoned F0 verification failed for syllable {index}: only "
+                f"{near}/{len(core_values)} core frames within {f0_tolerance_cents} cents of {target} Hz."
             )
 
 
@@ -1051,10 +1405,14 @@ def synthesize_intoned_phrase(
     tts: BaseTts,
     stress_service: SyllableStressService,
     phrase_id: str,
+    *,
+    bpm: float = BPM,
 ) -> IntonedPhraseAudio:
     """Synthesize (and internally verify) the intoned reference audio for ``text``."""
 
-    return IntonedSynthesisService(tts=tts, stress_service=stress_service).synthesize(text, phrase_id)
+    return IntonedSynthesisService(tts=tts, stress_service=stress_service).synthesize(
+        text, phrase_id, bpm=bpm
+    )
 
 
 def upload_intoned_audio(phrase_id: str, wav_bytes: bytes) -> str:

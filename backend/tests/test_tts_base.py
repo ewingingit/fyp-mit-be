@@ -110,7 +110,7 @@ def test_default_call_contract_and_synthesized_speech_metadata() -> None:
     speech = KokoroTts(pipeline=pipeline).synthesize("Hello")
 
     assert pipeline.calls == [
-        {"text": "Hello", "voice": "af_heart", "speed": 1.0, "split_pattern": None}
+        {"text": "Hello", "voice": "af_heart", "speed": 0.7, "split_pattern": None}
     ]
     assert isinstance(speech, SynthesizedSpeech)
     assert speech.samples.dtype == np.float64

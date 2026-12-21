@@ -22,7 +22,7 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Literal, Protocol, runtime_checkable
 
-from ...core.constants import F_HIGH_HZ, F_LOW_HZ, T_BEAT_MS
+from ...core.constants import BPM, F_HIGH_HZ, F_LOW_HZ, T_BEAT_MS, beat_ms_for_bpm
 
 SyllableStress = Literal["low", "high"]
 
@@ -90,6 +90,7 @@ class SyllablePlan:
     text: str
     words: tuple[str, ...]
     syllables: tuple[SyllableSegment, ...]
+    bpm: float = float(BPM)
 
     @property
     def syllable_count(self) -> int:
@@ -120,10 +121,13 @@ def f0_for_stress(
     return high_hz if stress == "high" else low_hz
 
 
-def syllable_onsets_ms(syllable_count: int) -> list[float]:
-    """One syllable per beat at the prototype tempo: onset[i] = i * T_BEAT_MS."""
+def syllable_onsets_ms(syllable_count: int, bpm: float = BPM) -> list[float]:
+    """One syllable per beat: onset[i] = i * (60000 / bpm) ms, rounded to 0.1."""
 
-    return [round(i * T_BEAT_MS, 1) for i in range(syllable_count)]
+    # Preserve the exact reported contract at the default 55 BPM
+    # (T_BEAT_MS=1090.9); other tempos use exact 60000/bpm.
+    beat_ms = T_BEAT_MS if float(bpm) == float(BPM) else beat_ms_for_bpm(bpm)
+    return [round(i * beat_ms, 1) for i in range(syllable_count)]
 
 
 class HeuristicSyllabificationBackend:
@@ -263,7 +267,8 @@ class SyllableStressService:
     def backend(self) -> SyllabificationBackend:
         return self._backend
 
-    def plan(self, text: str) -> SyllablePlan:
+    def plan(self, text: str, bpm: float = BPM) -> SyllablePlan:
+        beat_ms_for_bpm(bpm)  # validate early; onsets derive from it below
         words = _tokenize_words(text)
         segments: list[SyllableSegment] = []
         for word in words:
@@ -286,7 +291,7 @@ class SyllableStressService:
                         is_function_word=is_function,
                     )
                 )
-        onsets = syllable_onsets_ms(len(segments))
+        onsets = syllable_onsets_ms(len(segments), bpm=bpm)
         segments = [
             SyllableSegment(
                 text=segment.text,
@@ -297,7 +302,9 @@ class SyllableStressService:
             )
             for segment, onset in zip(segments, onsets)
         ]
-        return SyllablePlan(text=text, words=tuple(words), syllables=tuple(segments))
+        return SyllablePlan(
+            text=text, words=tuple(words), syllables=tuple(segments), bpm=float(bpm)
+        )
 
 
 def default_syllabification_backend() -> SyllabificationBackend:
