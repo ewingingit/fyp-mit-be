@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
@@ -40,17 +41,20 @@ from ..core.constants import (
     AUDIO_MIME_TYPE,
     BPM,
     DEFAULT_QUESTION_PROMPT,
+    F_HIGH_HZ,
+    F_LOW_HZ,
     REFERENCE_OBJECT_PATH_TEMPLATE,
 )
 from ..db.schemas import Phrase, Syllable, SyllableStress
 from ..models.dto import PhraseCreate
+from ..services.create_sentence.syllable_stress import SyllableStressService
 from ..services.intoned_synthesis.intoned_synthesis import (
     IntonedSynthesisService,
     SynthesisDependencyError,
     SynthesisError,
     upload_intoned_audio,
 )
-from ..services.create_sentence.syllable_stress import SyllableStressService
+from ..services.soulx_singer.renderer import get_intoned_renderer, select_soulx_prompt
 from ..services.tts_base.tts_base import TtsUnavailableError, get_base_tts
 from ..services.vocal_calibration.comfortable_pitch import PitchTargets
 from ..services.vocal_calibration.repository import CalibrationRepositoryUnavailable
@@ -68,8 +72,36 @@ _SYNTHESIS_DEPENDENCY_STATUS: int = 503
 
 _PHRASE_SELECT_COLUMNS = (
     "id,text,question_prompt,bpm,syllables,syllable_onsets_ms,reference_f0_hz,"
-    "reference_audio_path,created_at,calibration_id,target_low_hz,target_high_hz"
+    "reference_audio_path,created_at,calibration_id,target_low_hz,target_high_hz,"
+    "synthesis_engine,soulx_prompt_id"
 )
+
+
+def _resolve_synthesis_engine() -> str:
+    """Return the configured synthesis engine (default ``kokoro``)."""
+
+    raw = os.environ.get("MIT_SYNTHESIS_ENGINE")
+    if not raw or not raw.strip():
+        return "kokoro"
+    engine = raw.strip().lower()
+    return engine if engine == "soulx" else "kokoro"
+
+
+def _resolve_soulx_prompt_id(pitch_targets: PitchTargets | None) -> str | None:
+    """Return the SoulX clinician prompt id the current request will use.
+
+    Mirrors ``IntonedSynthesisService``'s prompt selection: ``SOULX_PROMPT_ID``
+    (when set to a non-``auto`` value) wins verbatim, otherwise the
+    pitch-tiered auto-selection.  Resolution failures degrade to a cache miss.
+    """
+
+    try:
+        targets = pitch_targets or PitchTargets(low_hz=F_LOW_HZ, high_hz=F_HIGH_HZ)
+        prompt_id = os.environ.get("SOULX_PROMPT_ID", "auto")
+        resolved = select_soulx_prompt(targets, prompt_id or None)
+    except Exception:  # noqa: BLE001 - unresolved prompt id must not sink creation
+        return None
+    return str(resolved) if resolved else None
 
 
 def register_phrases_router(app: FastAPI) -> None:
@@ -254,6 +286,8 @@ def _row_to_phrase(row: dict) -> Phrase:
         calibration_id=str(calibration_id) if calibration_id else None,
         target_low_hz=_optional_float(row.get("target_low_hz")),
         target_high_hz=_optional_float(row.get("target_high_hz")),
+        synthesis_engine=str(row.get("synthesis_engine")) if row.get("synthesis_engine") else None,
+        soulx_prompt_id=str(row.get("soulx_prompt_id")) if row.get("soulx_prompt_id") else None,
     )
 
 
@@ -289,6 +323,8 @@ def _insert_phrase(
     target_low_hz: float | None = None,
     target_high_hz: float | None = None,
     bpm: float = _BPM,
+    synthesis_engine: str | None = None,
+    soulx_prompt_id: str | None = None,
 ) -> dict:
     """Insert a phrase row; JSONB payloads are real arrays, never JSON strings."""
 
@@ -311,6 +347,10 @@ def _insert_phrase(
         payload["target_low_hz"] = float(target_low_hz)
     if target_high_hz is not None:
         payload["target_high_hz"] = float(target_high_hz)
+    if synthesis_engine is not None:
+        payload["synthesis_engine"] = synthesis_engine
+    if soulx_prompt_id is not None:
+        payload["soulx_prompt_id"] = soulx_prompt_id
     client = get_supabase_client()
     response = (
         client.from_("phrases")
@@ -393,19 +433,23 @@ async def create_phrase_endpoint(body: PhraseCreate) -> Phrase:
     if not math.isfinite(bpm) or bpm <= 0:
         raise _invalid_phrase("bpm must be a positive finite number.")
 
+    engine = _resolve_synthesis_engine()
+    soulx_prompt_id = _resolve_soulx_prompt_id(pitch_targets) if engine == "soulx" else None
+
     # Reuse an identical calibrated render when one already exists:
-    # keyed on (text, bpm, low_hz, high_hz, calibration_id, prompt).
+    # keyed on (text, bpm, low_hz, high_hz, calibration_id, prompt, engine).
     try:
         existing = _find_phrase_by_text(text)
     except Exception:  # noqa: BLE001 - cache miss must not sink creation
         existing = None
-    if (
+    reuse_ok = (
         existing is not None
         and existing.reference_audio_path
         and existing.text == text
         and existing.question_prompt == question_prompt
         and int(round(float(existing.bpm))) == int(round(bpm))
         and existing.calibration_id == calibration_id
+        and existing.synthesis_engine == engine
         and (
             (pitch_targets is None and existing.target_low_hz is None)
             or (
@@ -416,14 +460,32 @@ async def create_phrase_endpoint(body: PhraseCreate) -> Phrase:
                 and math.isclose(existing.target_high_hz, pitch_targets.high_hz)
             )
         )
-    ):
+    )
+    if engine == "soulx":
+        # A SoulX cache hit must also come from the same clinician prompt; an
+        # unresolved current prompt id degrades safely to a cache miss.
+        reuse_ok = (
+            reuse_ok
+            and soulx_prompt_id is not None
+            and existing is not None
+            and existing.soulx_prompt_id == soulx_prompt_id
+        )
+    if reuse_ok:
         return existing
 
     try:
-        synthesis_service = IntonedSynthesisService(
-            tts=get_base_tts(),
-            stress_service=SyllableStressService(),
-        )
+        if engine == "soulx":
+            synthesis_service = IntonedSynthesisService(
+                tts=get_base_tts(),
+                stress_service=SyllableStressService(),
+                engine="soulx",
+                renderer=get_intoned_renderer(),
+            )
+        else:
+            synthesis_service = IntonedSynthesisService(
+                tts=get_base_tts(),
+                stress_service=SyllableStressService(),
+            )
 
         def _run_synthesis() -> Any:
             try:
@@ -446,6 +508,8 @@ async def create_phrase_endpoint(body: PhraseCreate) -> Phrase:
                 )
 
         audio = await run_in_threadpool(_run_synthesis)
+        if engine == "soulx":
+            soulx_prompt_id = getattr(audio, "soulx_prompt_id", None)
     except TtsUnavailableError as exc:
         raise _error(
             _SYNTHESIS_DEPENDENCY_STATUS,
@@ -519,6 +583,8 @@ async def create_phrase_endpoint(body: PhraseCreate) -> Phrase:
             target_low_hz=audio.target_low_hz,
             target_high_hz=audio.target_high_hz,
             bpm=bpm,
+            synthesis_engine=engine,
+            soulx_prompt_id=soulx_prompt_id,
         )
         merged = {**inserted, "reference_audio_path": object_path}
         phrase = _row_to_phrase(merged)

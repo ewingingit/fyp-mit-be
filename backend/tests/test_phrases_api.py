@@ -376,3 +376,102 @@ def test_post_phrase_without_calibration_has_null_calibration_fields(client) -> 
     assert body["target_low_hz"] is None
     assert body["target_high_hz"] is None
     assert body["reference_f0_hz"] == [155.6, 130.8]
+
+
+# ---------------------------------------------------------------------------
+# SoulX engine (CI-safe: fake renderer / stubbed sidecar; no GPU/network)
+# ---------------------------------------------------------------------------
+
+
+def _soulx_fake_renderer() -> object:
+    from backend.app.services.soulx_singer.renderer import FakeSoulXRenderer
+
+    return FakeSoulXRenderer()
+
+
+def test_post_phrase_soulx_fake_renderer_stores_and_uploads_identically(client, monkeypatch) -> None:
+    monkeypatch.setenv("MIT_SYNTHESIS_ENGINE", "soulx")
+    monkeypatch.setattr(phrases_module, "get_intoned_renderer", _soulx_fake_renderer)
+
+    response = client.post("/api/v1/phrases", json={"text": "I want water"})
+    assert response.status_code == 201, response.text
+    body = response.json()
+    assert body["synthesis_engine"] == "soulx"
+    assert body["soulx_prompt_id"]
+    assert len(body["syllables"]) == 4
+    assert body["syllable_onsets_ms"] == [0.0, 1090.9, 2181.8, 3272.7]
+    assert body["reference_f0_hz"] == [130.8, 155.6, 155.6, 130.8]
+    assert str(body["reference_audio_path"]).endswith("/ref_55bpm.wav")
+
+    # Same persistence path as Kokoro: one DB row + one real WAV upload.
+    fake_client = phrases_module.get_supabase_client()
+    assert len(fake_client.store) == 1
+    row = fake_client.store[0]
+    assert row["synthesis_engine"] == "soulx"
+    assert row["soulx_prompt_id"]
+    assert row["text"] == "I want water"
+    assert len(fake_client.storage.uploads) == 1
+    upload_path = body["reference_audio_path"]
+    wav_bytes = fake_client.storage.uploads[upload_path]
+    assert wav_bytes[:4] == b"RIFF" and wav_bytes[8:12] == b"WAVE"
+
+
+def test_post_phrase_soulx_sidecar_down_returns_503_and_no_db_row(client, monkeypatch) -> None:
+    from backend.app.services.soulx_singer.renderer import SoulXDependencyError
+
+    monkeypatch.setenv("MIT_SYNTHESIS_ENGINE", "soulx")
+
+    class DownRenderer:
+        def render(self, metadata, *, prompt_id, control, seed, cfg):
+            raise SoulXDependencyError("SoulX sidecar unreachable or timed out")
+
+    monkeypatch.setattr(phrases_module, "get_intoned_renderer", lambda: DownRenderer())
+
+    response = client.post("/api/v1/phrases", json={"text": "Sleepy"})
+    assert response.status_code == 503
+    assert _detail(response)["code"] == "SYNTHESIS_UNAVAILABLE"
+
+    fake_client = phrases_module.get_supabase_client()
+    assert fake_client.store == []
+    assert fake_client.storage.uploads == {}
+
+
+def test_soulx_request_does_not_reuse_kokoro_cached_render(client, monkeypatch) -> None:
+    monkeypatch.setenv("MIT_SYNTHESIS_ENGINE", "soulx")
+    monkeypatch.setattr(phrases_module, "get_intoned_renderer", _soulx_fake_renderer)
+
+    # Seed an already-cached Kokoro render for the same normalized text.
+    kokoro_id = "44444444-4444-4444-8444-444444444444"
+    fake_client = phrases_module.get_supabase_client()
+    fake_client.store.append(
+        {
+            "id": kokoro_id,
+            "text": "Sleepy",
+            "question_prompt": DEFAULT_QUESTION_PROMPT,
+            "bpm": 55,
+            "syllables": [
+                {"text": "Slee", "stress": "high", "onset_ms": 0.0},
+                {"text": "py", "stress": "low", "onset_ms": 1090.9},
+            ],
+            "syllable_onsets_ms": [0.0, 1090.9],
+            "reference_f0_hz": [155.6, 130.8],
+            "reference_audio_path": f"{kokoro_id}/ref_55bpm.wav",
+            "created_at": "2026-12-21T00:00:00Z",
+            "calibration_id": None,
+            "target_low_hz": None,
+            "target_high_hz": None,
+            "synthesis_engine": "kokoro",
+            "soulx_prompt_id": None,
+        }
+    )
+
+    response = client.post("/api/v1/phrases", json={"text": "Sleepy"})
+    assert response.status_code == 201, response.text
+    body = response.json()
+
+    # The Kokoro render must NOT be reused for a SoulX request: a fresh SoulX
+    # row is created instead.
+    assert body["id"] != kokoro_id
+    assert body["synthesis_engine"] == "soulx"
+    assert len(fake_client.store) == 2
+    assert fake_client.store[1]["synthesis_engine"] == "soulx"

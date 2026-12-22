@@ -35,6 +35,7 @@ import inspect
 import itertools
 import logging
 import math
+import os
 from dataclasses import dataclass
 from dataclasses import replace as dataclass_replace
 from typing import Any
@@ -68,6 +69,16 @@ from ..create_sentence.syllable_stress import (
     f0_for_stress,
     syllable_onsets_ms,
 )
+from ..soulx_singer.renderer import (
+    SOULX_SAMPLE_RATE_HZ,
+    IntonedRenderer,
+    SoulXDependencyError,
+    SoulXRenderError,
+    derive_deterministic_seed,
+    get_intoned_renderer,
+    select_soulx_prompt,
+)
+from ..soulx_singer.score import build_soulx_metadata
 from ..tts_base.tts_base import BaseTts, SynthesizedSpeech, TtsUnavailableError
 from ..vocal_calibration.comfortable_pitch import PitchTargets
 
@@ -100,6 +111,9 @@ SILENCE_PEAK_RATIO: float = 0.02
 SILENCE_ABSOLUTE_FLOOR: float = 1e-4
 SEGMENT_MIN_GAP_MS_CANDIDATES: tuple[float, ...] = (75.0, 50.0, 35.0)
 
+_RMS_REFERENCE: float = 0.18
+"""Target RMS that SoulX output is scaled toward, matching Kokoro loudness."""
+
 
 class SynthesisError(RuntimeError):
     """Base error for intoned synthesis failures (mapped to a safe API error)."""
@@ -125,6 +139,7 @@ class IntonedPhraseAudio:
     calibration_id: str | None = None
     bpm: float = float(BPM)
     kokoro_voice: str | None = None
+    soulx_prompt_id: str | None = None
 
     @property
     def duration_seconds(self) -> float:
@@ -171,9 +186,14 @@ class IntonedSynthesisService:
         self,
         tts: BaseTts,
         stress_service: SyllableStressService | None = None,
+        *,
+        engine: str = "kokoro",
+        renderer: IntonedRenderer | None = None,
     ) -> None:
         self.tts = tts
         self.stress_service = stress_service or SyllableStressService()
+        self.engine = engine
+        self.renderer = renderer
 
     def synthesize(
         self,
@@ -229,51 +249,68 @@ class IntonedSynthesisService:
             text=normalized_text, words=plan.words, syllables=tuple(segments), bpm=float(bpm)
         )
 
-        # Base speech is the expensive step (Kokoro model inference) and is
-        # deterministic for identical text, so synthesize it exactly once and
-        # only retry span extraction/rendering below.
-        base_speech, kokoro_voice = self._synthesize_base_speech(normalized_text, targets)
+        kokoro_voice: str | None = None
+        soulx_prompt_id: str | None = None
+        samples: np.ndarray | None = None
+        if self.engine == "soulx":
+            soulx_result = _render_soulx_samples(
+                normalized_text,
+                plan,
+                targets,
+                syllable_count,
+                onsets,
+                f0_values,
+                bpm=float(bpm),
+                renderer=self.renderer,
+            )
+            if soulx_result is not None:
+                samples, soulx_prompt_id = soulx_result
+        if samples is None:
+            # Base speech is the expensive step (Kokoro model inference) and is
+            # deterministic for identical text, so synthesize it exactly once and
+            # only retry span extraction/rendering below.
+            base_speech, kokoro_voice = self._synthesize_base_speech(normalized_text, targets)
 
-        # attempt 0: phoneme vowel-aware stretch; attempt 1: energy alignment
-        # + uniform stretch; attempt 2: phoneme alignment + uniform stretch
-        # at a gentler fill (less extreme stretching).
-        attempts = [
-            {"force_energy_alignment": False, "vowel_aware": True, "fill_ratio": LEGATO_FILL_RATIO},
-            {"force_energy_alignment": True, "vowel_aware": False, "fill_ratio": LEGATO_FILL_RATIO},
-            {"force_energy_alignment": False, "vowel_aware": False, "fill_ratio": 0.85},
-        ]
-        last_error: SynthesisError | None = None
-        for attempt, cfg in enumerate(attempts):
-            try:
-                samples = _render_intoned_samples(
-                    base_speech,
-                    plan,
-                    onsets,
-                    f0_values,
-                    bpm=float(bpm),
-                    **cfg,
-                )
-                verify_rendered_phrase(
-                    samples=samples,
-                    sample_rate=_SYNTHESIS_SAMPLE_RATE_HZ,
-                    syllable_count=syllable_count,
-                    syllable_onsets_ms=onsets,
-                    reference_f0_hz=f0_values,
-                    pitch_targets=targets,
-                    bpm=float(bpm),
-                )
-                break
-            except SynthesisDependencyError:
-                raise
-            except SynthesisError as exc:
-                last_error = exc
-                if attempt == 2:
-                    raise SynthesisError(
-                        "Intoned synthesis could not produce verified syllable audio; "
-                        "syllable boundary/pitch alignment failed. No output metadata was invented."
-                    ) from last_error
-        else:  # pragma: no cover - defensive
-            raise SynthesisError("Intoned synthesis did not produce verified output.") from last_error
+            # attempt 0: phoneme vowel-aware stretch; attempt 1: energy alignment
+            # + uniform stretch; attempt 2: phoneme alignment + uniform stretch
+            # at a gentler fill (less extreme stretching).
+            attempts = [
+                {"force_energy_alignment": False, "vowel_aware": True, "fill_ratio": LEGATO_FILL_RATIO},
+                {"force_energy_alignment": True, "vowel_aware": False, "fill_ratio": LEGATO_FILL_RATIO},
+                {"force_energy_alignment": False, "vowel_aware": False, "fill_ratio": 0.85},
+            ]
+            last_error: SynthesisError | None = None
+            for attempt, cfg in enumerate(attempts):
+                try:
+                    samples = _render_intoned_samples(
+                        base_speech,
+                        plan,
+                        onsets,
+                        f0_values,
+                        bpm=float(bpm),
+                        **cfg,
+                    )
+                    verify_rendered_phrase(
+                        samples=samples,
+                        sample_rate=_SYNTHESIS_SAMPLE_RATE_HZ,
+                        syllable_count=syllable_count,
+                        syllable_onsets_ms=onsets,
+                        reference_f0_hz=f0_values,
+                        pitch_targets=targets,
+                        bpm=float(bpm),
+                    )
+                    break
+                except SynthesisDependencyError:
+                    raise
+                except SynthesisError as exc:
+                    last_error = exc
+                    if attempt == 2:
+                        raise SynthesisError(
+                            "Intoned synthesis could not produce verified syllable audio; "
+                            "syllable boundary/pitch alignment failed. No output metadata was invented."
+                        ) from last_error
+            else:  # pragma: no cover - defensive
+                raise SynthesisError("Intoned synthesis did not produce verified output.") from last_error
 
         wav_bytes = encode_wav_bytes(
             samples,
@@ -294,6 +331,7 @@ class IntonedSynthesisService:
             calibration_id=calibration_id,
             bpm=float(bpm),
             kokoro_voice=kokoro_voice,
+            soulx_prompt_id=soulx_prompt_id,
         )
 
     def _synthesize_base_speech(
@@ -343,6 +381,156 @@ class IntonedSynthesisService:
         if speech.samples is None:
             raise SynthesisError("Base speech synthesis produced no samples.")
         return speech, (str(voice) if voice else None)
+
+
+def _resolve_soulx_prompt_id(targets: PitchTargets) -> str:
+    """Resolve the SoulX clinician prompt id for ``targets``.
+
+    ``SOULX_PROMPT_ID`` (when set to a non-``auto`` value) wins verbatim;
+    otherwise the pitch-tiered auto-selection from ``select_soulx_prompt``
+    picks the closest clinician prompt tier.  A failure to resolve the
+    prompt id must never sink a render, so it degrades to ``auto`` (which the
+    renderer-side selection treats as pitch-tiered).
+    """
+
+    prompt_id = os.environ.get("SOULX_PROMPT_ID", "auto")
+    try:
+        resolved = select_soulx_prompt(targets, prompt_id or None)
+    except Exception:  # noqa: BLE001 - prompt selection must not sink synthesis
+        resolved = "auto"
+    return str(resolved) if resolved else "auto"
+
+
+def _render_soulx_samples(
+    normalized_text: str,
+    plan: SyllablePlan,
+    targets: PitchTargets,
+    syllable_count: int,
+    onsets: list[float],
+    f0_values: list[float],
+    *,
+    bpm: float,
+    renderer: IntonedRenderer | None,
+) -> tuple[np.ndarray, str] | None:
+    """Render one phrase via the SoulX engine and pass it through the shared gate.
+
+    The SoulX branch swaps in *before* any Kokoro/Praat work: the score
+    metadata is built from the plan, the sidecar renders a 24 kHz WAV, and the
+    result is resampled to the 16 kHz contract, trimmed/padded to exactly N
+    beats, and loudness-normalized before ``verify_rendered_phrase``.  On any
+    SoulX failure, ``SOULX_FALLBACK_TO_KOKORO`` (default ``false``) controls
+    whether the caller falls through to the Kokoro path.
+    """
+
+    active_renderer = renderer or get_intoned_renderer()
+    prompt_id = _resolve_soulx_prompt_id(targets)
+    seed = derive_deterministic_seed(normalized_text, bpm, targets)
+    metadata = build_soulx_metadata(plan, targets, bpm)
+    control = os.environ.get("SOULX_CONTROL", "melody") or "melody"
+    try:
+        cfg = float(os.environ.get("SOULX_CFG", "2.5") or "2.5")
+    except ValueError:
+        cfg = 2.5
+
+    try:
+        samples24k = active_renderer.render(
+            metadata,
+            prompt_id=prompt_id,
+            control=control,
+            seed=seed,
+            cfg=cfg,
+        )
+    except SoulXDependencyError as exc:
+        if os.environ.get("SOULX_FALLBACK_TO_KOKORO", "").strip().lower() == "true":
+            logger.warning(
+                "soulx dependency failure; falling back to kokoro: %s", exc
+            )
+            return None
+        raise SynthesisDependencyError(str(exc)) from exc
+    except SoulXRenderError as exc:
+        if os.environ.get("SOULX_FALLBACK_TO_KOKORO", "").strip().lower() == "true":
+            logger.warning("soulx render failure; falling back to kokoro: %s", exc)
+            return None
+        raise SynthesisError(str(exc)) from exc
+
+    samples = resample_to_sample_rate(samples24k, SOULX_SAMPLE_RATE_HZ, AUDIO_SAMPLE_RATE_HZ)
+    samples = fit_exact_beats(samples, syllable_count, bpm, fade_ms=10)
+    samples = normalize_loudness(samples)
+    verify_rendered_phrase(
+        samples=samples,
+        sample_rate=AUDIO_SAMPLE_RATE_HZ,
+        syllable_count=syllable_count,
+        syllable_onsets_ms=onsets,
+        reference_f0_hz=f0_values,
+        pitch_targets=targets,
+        bpm=bpm,
+    )
+    return samples, prompt_id
+
+
+def fit_exact_beats(
+    samples: np.ndarray,
+    syllable_count: int,
+    bpm: float,
+    fade_ms: float = 10,
+) -> np.ndarray:
+    """Trim/pad ``samples`` to exactly ``N * beat_s`` at 16 kHz.
+
+    ``beat_ms`` uses ``T_BEAT_MS`` when ``bpm == 55`` and
+    ``beat_ms_for_bpm(bpm)`` otherwise (matching the verifier's duration math),
+    so the output duration is exactly ``N`` beats.  A raised-cosine micro-fade
+    (``fade_ms``, clamped to 5-15 ms) is applied to any *trimmed* boundary to
+    avoid clicks when a trailing syllable is still decaying.
+    """
+
+    array = np.asarray(samples, dtype=np.float64).reshape(-1)
+    if syllable_count <= 0:
+        raise SynthesisError("Cannot fit beats for zero syllables.")
+    try:
+        beat_ms = float(T_BEAT_MS) if float(bpm) == float(BPM) else beat_ms_for_bpm(bpm)
+    except ValueError as exc:
+        raise SynthesisError(str(exc)) from exc
+    beat_s = beat_ms / 1000.0
+    target_count = max(1, round(syllable_count * beat_s * _SYNTHESIS_SAMPLE_RATE_HZ))
+
+    trimmed = False
+    if array.size > target_count:
+        array = array[:target_count].copy()
+        trimmed = True
+    elif array.size < target_count:
+        array = np.pad(array, (0, target_count - array.size))
+
+    if trimmed:
+        fade = max(1, round(float(np.clip(fade_ms, 5.0, 15.0)) / 1000.0 * _SYNTHESIS_SAMPLE_RATE_HZ))
+        fade = min(fade, array.size)
+        if fade > 1:
+            window = 0.5 + 0.5 * np.cos(np.linspace(0.0, np.pi, fade))
+            array[-fade:] *= window
+    return array
+
+
+def normalize_loudness(samples: np.ndarray) -> np.ndarray:
+    """Scale toward a fixed RMS reference so SoulX and Kokoro volumes match.
+
+    A single linear gain drives the whole buffer toward ``_RMS_REFERENCE``
+    (0.18), capped so the peak never exceeds full scale.  Silence is never
+    amplified (a silent/effectively silent buffer is returned unchanged).
+    """
+
+    array = np.asarray(samples, dtype=np.float64).reshape(-1)
+    if array.size == 0:
+        return array.copy()
+    peak = float(np.max(np.abs(array)))
+    if peak <= SILENCE_ABSOLUTE_FLOOR:
+        return array.copy()
+    rms = float(np.sqrt(np.mean(array * array)))
+    if rms <= SILENCE_ABSOLUTE_FLOOR:
+        return array.copy()
+    gain = _RMS_REFERENCE / rms
+    peak_after = peak * gain
+    if peak_after > 0.98:
+        gain *= 0.98 / peak_after
+    return array * gain
 
 
 def _render_intoned_samples(

@@ -77,6 +77,8 @@ class Phrase(BaseModel):
     calibration_id: str | None = None
     target_low_hz: float | None = None
     target_high_hz: float | None = None
+    synthesis_engine: str | None = None
+    soulx_prompt_id: str | None = None
 
     @model_validator(mode="after")
     def derive_syllable_count(self) -> Phrase:
