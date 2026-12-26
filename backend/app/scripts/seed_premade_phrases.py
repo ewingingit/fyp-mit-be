@@ -5,13 +5,13 @@ Runs the full FR-PHR-03 pipeline (syllable/stress planning -> intoned synthesis
 Idempotent per normalized phrase text: existing rows are checked first and are
 never deleted, overwritten, or duplicated.
 
-Blocker reporting: if local Kokoro (base TTS), Praat, synthesis dependencies, or
+Blocker reporting: if the SoulX-Singer sidecar, synthesis dependencies, or
 Supabase setup/access block rendering/upload/insert, the script reports the
 failure explicitly and exits non-zero.  It never inserts rows with fabricated
 audio, null placeholders, or local temporary paths.
 
-Run from repository root (with backend runtime dependencies + a local Kokoro
-model configured; see ``backend.app.services.tts_base``)::
+Run from repository root (with backend runtime dependencies + the SoulX-Singer
+sidecar running)::
 
     python -m backend.app.scripts.seed_premade_phrases
 
@@ -32,15 +32,15 @@ from dotenv import load_dotenv
 from ..core.constants import (
     REFERENCE_OBJECT_PATH_TEMPLATE,
 )
-from ..services.intoned_synthesis import (
+from ..services.intoned_synthesis.intoned_synthesis import (
     IntonedPhraseAudio,
     IntonedSynthesisService,
     SynthesisDependencyError,
     SynthesisError,
     upload_intoned_audio,
 )
-from ..services.syllable_stress import SyllableStressService
-from ..services.tts_base import TtsUnavailableError, get_base_tts
+from ..services.create_sentence.syllable_stress import SyllableStressService
+from ..services.soulx_singer.renderer import get_intoned_renderer
 from ..supabase_client import get_supabase_client
 
 load_dotenv(Path(__file__).resolve().parents[2] / ".env")
@@ -59,7 +59,7 @@ REQUIRED_PHRASES: tuple[dict[str, str], ...] = (
 _BPM: int = 55
 _PHRASE_SELECT_COLUMNS = (
     "id,text,question_prompt,bpm,syllables,syllable_onsets_ms,reference_f0_hz,"
-    "reference_audio_path,created_at"
+    "reference_audio_path,created_at,synthesis_engine,soulx_prompt_id"
 )
 
 
@@ -76,9 +76,24 @@ def _normalize_text(value: str) -> str:
 
 
 def _find_existing_phrase_id(text: str) -> str | None:
+    """Return an *uncalibrated* existing default phrase id, else None.
+
+    Only default seeds match here; a user-calibrated phrase (``calibration_id``
+    set) or one whose calibration was deleted (``ON DELETE SET NULL`` leaves
+    ``target_low_hz``/``target_high_hz`` set) never blocks default seeding.
+    """
+
     normalized_text = _normalize_text(text)
     client = get_supabase_client()
-    response = client.from_("phrases").select("id").eq("text", normalized_text).limit(1).execute()
+    response = (
+        client.from_("phrases")
+        .select("id")
+        .eq("text", normalized_text)
+        .is_("calibration_id", "null")
+        .is_("target_low_hz", "null")
+        .limit(1)
+        .execute()
+    )
     rows = response.data or []
     if not rows:
         return None
@@ -99,6 +114,8 @@ def _insert_phrase(
     object_path: str,
     phrase_id: str | None = None,
     created_at: str | None = None,
+    synthesis_engine: str = "soulx",
+    soulx_prompt_id: str | None = None,
 ) -> dict:
     reserved_id = phrase_id or str(uuid4())
     timestamp = created_at or datetime.now(UTC).isoformat()
@@ -112,6 +129,8 @@ def _insert_phrase(
         "reference_audio_path": object_path,
         "reference_f0_hz": [float(value) for value in f0s],
         "created_at": timestamp,
+        "synthesis_engine": synthesis_engine,
+        "soulx_prompt_id": soulx_prompt_id,
     }
     client = get_supabase_client()
     response = (
@@ -175,8 +194,8 @@ def seed_premade_phrase(
     object_path = REFERENCE_OBJECT_PATH_TEMPLATE.format(phrase_id=phrase_id)
     try:
         synthesis = synthesis_service or IntonedSynthesisService(
-            tts=get_base_tts(),
             stress_service=SyllableStressService(),
+            renderer=get_intoned_renderer(),
         )
         audio: IntonedPhraseAudio = synthesis.synthesize(normalized_text, phrase_id)
         uploaded_object_path = upload_intoned_audio(phrase_id, audio.wav_bytes)
@@ -204,13 +223,12 @@ def seed_premade_phrase(
             object_path=object_path,
             phrase_id=phrase_id,
             created_at=datetime.now(UTC).isoformat(),
+            synthesis_engine="soulx",
+            soulx_prompt_id=getattr(audio, "soulx_prompt_id", None),
         )
         returned_id = str(inserted.get("id") or phrase_id)
         return SeedResult(text=normalized_text, status="seeded", phrase_id=returned_id)
     except SynthesisDependencyError as exc:
-        _cleanup_partial(phrase_id, db_row_may_exist=True)
-        return SeedResult(text=normalized_text, status="failed", error=f"TTS_UNAVAILABLE: {exc}")
-    except TtsUnavailableError as exc:
         _cleanup_partial(phrase_id, db_row_may_exist=True)
         return SeedResult(text=normalized_text, status="failed", error=f"TTS_UNAVAILABLE: {exc}")
     except SynthesisError as exc:
@@ -231,10 +249,9 @@ def _is_tts_configuration_blocker(exc: BaseException) -> bool:
     name = type(exc).__name__.lower()
     message = str(exc).lower()
     return (
-        name in {"tsunavailableerror", "ttsunavailableerror"}
-        or "kokoro" in message
-        or "torch" in message
-        or "misaki" in message
+        name in {"synthesidependencyerror", "soulxdependencyerror"}
+        or "soulx" in message
+        or "sidecar" in message
         or "praat" in message
         or "parselmouth" in message
     )

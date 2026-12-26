@@ -6,18 +6,14 @@ python-multipart
 python-dotenv
 supabase
 
-# TTS: Kokoro-82M (local, no cloud fallback)
-kokoro==0.9.4
-misaki[en]==0.9.4
-torch
-torchaudio
-soundfile
-huggingface_hub
+# NOTE: SoulX-Singer runs in a separate sidecar environment
+# (soulx_service/requirements.txt) and must not be merged into this file.
 
 # Synthesis + DSP evaluation
 numpy
 scipy
 librosa
+soundfile
 praat-parselmouth
 cmudict
 g2p-en

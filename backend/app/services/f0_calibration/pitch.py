@@ -1,6 +1,6 @@
 """Melodic F0 + DTW pitch accuracy for Phases 3 and 4 only.
 
-* ``librosa.pyin`` F0 extraction, fmin=60 Hz, fmax=400 Hz.
+* ``librosa.pyin`` F0 extraction, fmin=60 Hz, fmax=500 Hz.
 * 16 kHz mono input; 25 ms frames; 10 ms hop; ``frame_length=1024`` samples
   (sufficient low-frequency resolution at fmin=60 Hz); voiced frames retain
   values, unvoiced/NaN frames are removed rather than counted as pitch errors.
@@ -17,9 +17,10 @@
   calibration.  Pitch score is null/not-gated for Phase 5 and all other phases;
   Phase 5 never calculates or requires pitch.
 
-Reference target F0 per syllable is F_LOW_HZ or F_HIGH_HZ in rendered phrases;
-rendered reference pyin is used when voiced, with supplied reference_f0_hz as a
-truthful target fallback, never as invented *user* F0.
+Reference target F0 per syllable is the phrase's low/high melody target (default
+``F_LOW_HZ``/``F_HIGH_HZ``; calibrated phrases use their calibration targets) in
+rendered phrases; rendered reference pyin is used when voiced, with supplied
+reference_f0_hz as a truthful target fallback, never as invented *user* F0.
 """
 
 from __future__ import annotations
@@ -31,19 +32,19 @@ from typing import Final
 import librosa
 import numpy as np
 
-from ..constants import F_HIGH_HZ, F_LOW_HZ
-from .dtw_alignment import run_dtw
-from .pronunciation import (
+from ...core.constants import F_HIGH_HZ, F_LOW_HZ
+from ..dtw_alignment.dtw_alignment import run_dtw
+from ..pronunciation.pronunciation import (
     HOP_LENGTH_SAMPLES,
     SAMPLE_RATE_HZ,
     SyllableMapping,
     SyllableWindow,
 )
-from .scoring import clamp_score
+from ..scoring.scoring import clamp_score
 
 PITCH_PHASES: Final[tuple[int, int]] = (3, 4)
 PITCH_FMIN_HZ: Final[float] = 60.0
-PITCH_FMAX_HZ: Final[float] = 400.0
+PITCH_FMAX_HZ: Final[float] = 500.0
 PITCH_FRAME_LENGTH_SAMPLES: Final[int] = 1024
 PITCH_HOP_LENGTH_SAMPLES: Final[int] = HOP_LENGTH_SAMPLES
 PITCH_FRAME_LENGTH_MS: Final[float] = (
@@ -348,8 +349,10 @@ def evaluate_pitch_phases_3_4(
         if user_semitones.size == 0:
             continue
         if octave_folding:
-            # Apply only when explicitly enabled. Target register folding uses
-            # the supplied per-syllable target semitone contour, not silently.
+            # Apply only when explicitly enabled. Reference F0 is per phrase:
+            # uncalibrated phrases use F_LOW_HZ/F_HIGH_HZ, calibrated phrases
+            # use their own targets. The F_HIGH_HZ comparison below only detects
+            # the *default* high note; it is not used for calibrated targets.
             target = F_LOW_TARGET_SEMITONES
             if math.isclose(
                 float(reference_f0_hz[syllable_index]), F_HIGH_HZ, abs_tol=0.1

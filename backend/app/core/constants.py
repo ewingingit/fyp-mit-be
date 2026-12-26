@@ -31,6 +31,27 @@ T_BEAT_EXACT_MS: Final[float] = 60000.0 / BPM
 BEAT_TOLERANCE_MS: Final[float] = 250.0
 """On-beat tolerance window in milliseconds."""
 
+# Legato synthesis defaults (see docs/improvement.md).  BPM stays anchored at
+# 55 for stored phrases, but every timing helper below derives its values
+# from an explicit ``bpm`` parameter so tempo can be adjusted later.
+LEGATO_FILL_RATIO: Final[float] = 0.92
+"""Fraction of each beat filled by active syllable audio (90-95% target)."""
+
+
+def beat_ms_for_bpm(bpm: float = BPM) -> float:
+    """Milliseconds per beat for ``bpm`` (``60000 / bpm``), validated finite."""
+
+    value = float(bpm)
+    if not math.isfinite(value) or value <= 0.0:
+        raise ValueError("bpm must be a positive finite number.")
+    return 60000.0 / value
+
+
+def beat_seconds_for_bpm(bpm: float = BPM) -> float:
+    """Seconds per beat for ``bpm``."""
+
+    return beat_ms_for_bpm(bpm) / 1000.0
+
 # Confirm without changing the required reported value.
 if round(T_BEAT_EXACT_MS, 1) != T_BEAT_MS:
     raise RuntimeError("T_BEAT_MS must equal 60000 / BPM rounded to one decimal")
@@ -113,6 +134,25 @@ RECORDING_OBJECT_PATH_TEMPLATE: Final[str] = (
 )
 
 # ---------------------------------------------------------------------------
+# Vocal calibration
+# ---------------------------------------------------------------------------
+
+MELODY_INTERVAL_SEMITONES: Final[float] = 3.0
+"""Semitone interval between the low and high melody notes (+3 st).
+
+``F_LOW_HZ``/``F_HIGH_HZ`` remain the uncalibrated defaults; a per-user
+calibration sets ``low_hz`` to the measured comfortable F0 and derives
+``high_hz = low_hz * 2 ** (MELODY_INTERVAL_SEMITONES / 12)``.
+"""
+
+CALIBRATION_STORAGE_BUCKET: Final[str] = "calibrations"
+CALIBRATIONS_BUCKET: Final[str] = CALIBRATION_STORAGE_BUCKET
+CALIBRATION_OBJECT_PATH_TEMPLATE: Final[str] = "{calibration_id}/vowel.wav"
+CALIBRATION_F0_MIN_HZ: Final[float] = 65.0
+CALIBRATION_F0_MAX_HZ: Final[float] = 330.0
+"""Accepted comfortable-F0 range; a median outside this range is rejected."""
+
+# ---------------------------------------------------------------------------
 # API defaults
 # ---------------------------------------------------------------------------
 
@@ -140,3 +180,9 @@ def recording_object_path(session_id: str, phase_number: int, attempt_number: in
         phase_number=phase_number,
         n=attempt_number,
     )
+
+
+def calibration_object_path(calibration_id: str) -> str:
+    """Return ``{calibration_id}/vowel.wav`` for the ``calibrations`` bucket."""
+
+    return CALIBRATION_OBJECT_PATH_TEMPLATE.format(calibration_id=calibration_id)

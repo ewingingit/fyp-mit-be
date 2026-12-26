@@ -6,12 +6,12 @@ import pytest
 
 import backend.app.scripts.seed_premade_phrases as seed_module
 from backend.app.core.constants import REFERENCE_OBJECT_PATH_TEMPLATE, T_BEAT_MS
-from backend.app.services.intoned_synthesis import (
+from backend.app.services.intoned_synthesis.intoned_synthesis import (
     IntonedPhraseAudio,
     SynthesisDependencyError,
     SynthesisError,
 )
-from backend.app.services.syllable_stress import SyllablePlan, SyllableSegment
+from backend.app.services.create_sentence.syllable_stress import SyllablePlan, SyllableSegment
 
 
 def test_required_seed_phrases_match_contract() -> None:
@@ -56,6 +56,7 @@ class _StubSynthesisService:
             plan=plan,
             syllable_onsets_ms=[0.0],
             reference_f0_hz=[155.6],
+            soulx_prompt_id="clinician_low",
         )
 
 
@@ -92,7 +93,7 @@ def test_seed_premade_phrase_reports_tts_unavailable(
     monkeypatch: object,
 ) -> None:
     monkeypatch.setattr(seed_module, "_find_existing_phrase_id", lambda text: None)  # type: ignore[attr-defined]
-    synthesis = _StubSynthesisService(failure=SynthesisDependencyError("Kokoro unavailable"))
+    synthesis = _StubSynthesisService(failure=SynthesisDependencyError("SoulX sidecar unavailable"))
     result = seed_module.seed_premade_phrase("Sleepy", seed_module.REQUIRED_PHRASES[1]["question_prompt"], synthesis_service=synthesis)  # type: ignore[attr-defined]
     assert result.status == "failed"
     assert result.error is not None
@@ -173,6 +174,8 @@ def test_seed_premade_phrase_insert_payload_has_reserved_id_created_at_and_json_
     assert isinstance(captured["onsets"], list)
     assert isinstance(captured["f0s"], list)
     assert len(captured["syllables"]) == len(captured["onsets"]) == len(captured["f0s"])
+    assert captured["synthesis_engine"] == "soulx"
+    assert captured["soulx_prompt_id"] == "clinician_low"
     json.dumps(captured["syllables"], ensure_ascii=False)
     json.dumps(captured["onsets"])
     json.dumps(captured["f0s"])

@@ -27,44 +27,70 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from datetime import UTC, datetime
-from typing import Any, Literal
-from uuid import uuid4
+from typing import Any
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, FastAPI, HTTPException, status
 from fastapi.responses import StreamingResponse
+from starlette.concurrency import run_in_threadpool
 
 from ..core.constants import (
     API_V1_PREFIX,
     AUDIO_MIME_TYPE,
+    BPM,
     DEFAULT_QUESTION_PROMPT,
+    F_HIGH_HZ,
+    F_LOW_HZ,
     REFERENCE_OBJECT_PATH_TEMPLATE,
 )
 from ..db.schemas import Phrase, Syllable, SyllableStress
 from ..models.dto import PhraseCreate
-from ..services.intoned_synthesis import (
+from ..services.create_sentence.syllable_stress import SyllableStressService
+from ..services.intoned_synthesis.intoned_synthesis import (
     IntonedSynthesisService,
     SynthesisDependencyError,
     SynthesisError,
     upload_intoned_audio,
 )
-from ..services.syllable_stress import SyllableStressService
-from ..services.tts_base import TtsUnavailableError, get_base_tts
+from ..services.soulx_singer.renderer import get_intoned_renderer, select_soulx_prompt
+from ..services.vocal_calibration.comfortable_pitch import PitchTargets
+from ..services.vocal_calibration.repository import CalibrationRepositoryUnavailable
 from ..supabase_client import get_supabase_client
+from .calibrations import get_repository as get_calibration_repository
 
 router = APIRouter(prefix=API_V1_PREFIX)
 
 _MAX_PHRASE_LENGTH: int = 200
 _MAX_QUESTION_PROMPT_LENGTH: int = 500
 _MAX_SYLLABLES: int = 32
-_BPM: Literal[55] = 55
+_BPM: int = BPM
 _SYNTHESIS_ERROR_STATUS: int = 500
 _SYNTHESIS_DEPENDENCY_STATUS: int = 503
 
 _PHRASE_SELECT_COLUMNS = (
     "id,text,question_prompt,bpm,syllables,syllable_onsets_ms,reference_f0_hz,"
-    "reference_audio_path,created_at"
+    "reference_audio_path,created_at,calibration_id,target_low_hz,target_high_hz,"
+    "synthesis_engine,soulx_prompt_id"
 )
+
+
+def _resolve_soulx_prompt_id(pitch_targets: PitchTargets | None) -> str | None:
+    """Return the SoulX clinician prompt id the current request will use.
+
+    Mirrors ``IntonedSynthesisService``'s prompt selection: ``SOULX_PROMPT_ID``
+    (when set to a non-``auto`` value) wins verbatim, otherwise the
+    pitch-tiered auto-selection.  Resolution failures degrade to a cache miss.
+    """
+
+    try:
+        targets = pitch_targets or PitchTargets(low_hz=F_LOW_HZ, high_hz=F_HIGH_HZ)
+        prompt_id = os.environ.get("SOULX_PROMPT_ID", "auto")
+        resolved = select_soulx_prompt(targets, prompt_id or None)
+    except Exception:  # noqa: BLE001 - unresolved prompt id must not sink creation
+        return None
+    return str(resolved) if resolved else None
 
 
 def register_phrases_router(app: FastAPI) -> None:
@@ -127,6 +153,33 @@ def _validate_question_prompt(value: str | None) -> str:
     if len(prompt) > _MAX_QUESTION_PROMPT_LENGTH:
         raise _invalid_phrase(f"question_prompt exceeds {_MAX_QUESTION_PROMPT_LENGTH} characters.")
     return prompt
+
+
+_CALIBRATION_NOT_FOUND_MESSAGE = "No vocal calibration exists for the supplied calibration_id."
+
+
+def _validate_calibration_uuid(calibration_id: str) -> None:
+    """Return ``404 CALIBRATION_NOT_FOUND`` for malformed UUIDs (not 503)."""
+
+    try:
+        UUID(calibration_id)
+    except (ValueError, AttributeError, TypeError):
+        raise _error(404, "CALIBRATION_NOT_FOUND", _CALIBRATION_NOT_FOUND_MESSAGE)
+
+
+def _resolve_calibration(calibration_id: str):
+    """Look up a stored calibration; 404 not found / 503 store unavailable."""
+
+    repository = get_calibration_repository()
+    try:
+        calibration = repository.get_calibration(calibration_id)
+    except CalibrationRepositoryUnavailable as exc:
+        raise _error(503, "SUPABASE_UNAVAILABLE", "Supabase persistence is unavailable.") from exc
+    except Exception as exc:
+        raise _error(503, "SUPABASE_UNAVAILABLE", "Supabase persistence is unavailable.") from exc
+    if calibration is None:
+        raise _error(404, "CALIBRATION_NOT_FOUND", _CALIBRATION_NOT_FOUND_MESSAGE)
+    return calibration
 
 
 # ---------------------------------------------------------------------------
@@ -207,18 +260,36 @@ def _row_to_phrase(row: dict) -> Phrase:
     f0s = _number_list(row.get("reference_f0_hz"))
     reference_audio_path = row.get("reference_audio_path")
     created_at = str(row.get("created_at") or datetime.now(UTC).isoformat())
+    calibration_id = row.get("calibration_id")
     return Phrase(
         id=str(row.get("id") or ""),
         text=str(row.get("text") or ""),
         question_prompt=str(row.get("question_prompt") or DEFAULT_QUESTION_PROMPT),
-        bpm=_BPM,
+        bpm=int(round(float(row.get("bpm") or _BPM))),
         syllables=syllable_items,
         syllable_onsets_ms=onsets,
         reference_f0_hz=f0s,
         reference_audio_path=str(reference_audio_path) if reference_audio_path else None,
         created_at=created_at,
         syllable_count=len(syllable_items) if syllable_items else None,
+        calibration_id=str(calibration_id) if calibration_id else None,
+        target_low_hz=_optional_float(row.get("target_low_hz")),
+        target_high_hz=_optional_float(row.get("target_high_hz")),
+        synthesis_engine=str(row.get("synthesis_engine")) if row.get("synthesis_engine") else None,
+        soulx_prompt_id=str(row.get("soulx_prompt_id")) if row.get("soulx_prompt_id") else None,
     )
+
+
+def _optional_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(numeric):
+        return None
+    return numeric
 
 
 def _find_phrase_by_text(text: str) -> Phrase | None:
@@ -237,6 +308,12 @@ def _insert_phrase(
     object_path: str,
     phrase_id: str | None = None,
     created_at: str | None = None,
+    calibration_id: str | None = None,
+    target_low_hz: float | None = None,
+    target_high_hz: float | None = None,
+    bpm: float = _BPM,
+    synthesis_engine: str | None = None,
+    soulx_prompt_id: str | None = None,
 ) -> dict:
     """Insert a phrase row; JSONB payloads are real arrays, never JSON strings."""
 
@@ -246,13 +323,23 @@ def _insert_phrase(
         "id": reserved_id,
         "text": text,
         "question_prompt": question_prompt,
-        "bpm": _BPM,
+        "bpm": int(round(float(bpm))),
         "syllables": syllables,
         "syllable_onsets_ms": [float(value) for value in onsets],
         "reference_audio_path": object_path,
         "reference_f0_hz": [float(value) for value in f0s],
         "created_at": timestamp,
     }
+    if calibration_id is not None:
+        payload["calibration_id"] = calibration_id
+    if target_low_hz is not None:
+        payload["target_low_hz"] = float(target_low_hz)
+    if target_high_hz is not None:
+        payload["target_high_hz"] = float(target_high_hz)
+    if synthesis_engine is not None:
+        payload["synthesis_engine"] = synthesis_engine
+    if soulx_prompt_id is not None:
+        payload["soulx_prompt_id"] = soulx_prompt_id
     client = get_supabase_client()
     response = (
         client.from_("phrases")
@@ -321,18 +408,87 @@ async def create_phrase_endpoint(body: PhraseCreate) -> Phrase:
     phrase_id = str(uuid4())
     object_path = REFERENCE_OBJECT_PATH_TEMPLATE.format(phrase_id=phrase_id)
 
+    pitch_targets: PitchTargets | None = None
+    calibration_id: str | None = None
+    if body.calibration_id is not None:
+        calibration_id = body.calibration_id.strip()
+        _validate_calibration_uuid(calibration_id)
+        calibration = _resolve_calibration(calibration_id)
+        pitch_targets = PitchTargets(
+            low_hz=calibration.low_hz, high_hz=calibration.high_hz
+        )
+
+    bpm: float = float(body.bpm) if getattr(body, "bpm", None) is not None else float(_BPM)
+    if not math.isfinite(bpm) or bpm <= 0:
+        raise _invalid_phrase("bpm must be a positive finite number.")
+
+    engine = "soulx"
+    soulx_prompt_id = _resolve_soulx_prompt_id(pitch_targets)
+
+    # Reuse an identical calibrated render when one already exists:
+    # keyed on (text, bpm, low_hz, high_hz, calibration_id, prompt, engine).
+    try:
+        existing = _find_phrase_by_text(text)
+    except Exception:  # noqa: BLE001 - cache miss must not sink creation
+        existing = None
+    reuse_ok = (
+        existing is not None
+        and existing.reference_audio_path
+        and existing.text == text
+        and existing.question_prompt == question_prompt
+        and int(round(float(existing.bpm))) == int(round(bpm))
+        and existing.calibration_id == calibration_id
+        and existing.synthesis_engine == engine
+        and (
+            (pitch_targets is None and existing.target_low_hz is None)
+            or (
+                pitch_targets is not None
+                and existing.target_low_hz is not None
+                and math.isclose(existing.target_low_hz, pitch_targets.low_hz)
+                and existing.target_high_hz is not None
+                and math.isclose(existing.target_high_hz, pitch_targets.high_hz)
+            )
+        )
+    )
+    # A SoulX cache hit must also come from the same clinician prompt; an
+    # unresolved current prompt id degrades safely to a cache miss.
+    reuse_ok = (
+        reuse_ok
+        and soulx_prompt_id is not None
+        and existing is not None
+        and existing.soulx_prompt_id == soulx_prompt_id
+    )
+    if reuse_ok:
+        return existing
+
     try:
         synthesis_service = IntonedSynthesisService(
-            tts=get_base_tts(),
             stress_service=SyllableStressService(),
+            renderer=get_intoned_renderer(),
         )
-        audio = synthesis_service.synthesize(text, phrase_id)
-    except TtsUnavailableError as exc:
-        raise _error(
-            _SYNTHESIS_DEPENDENCY_STATUS,
-            "SYNTHESIS_UNAVAILABLE",
-            "Local TTS or a required synthesis dependency is not configured.",
-        ) from exc
+
+        def _run_synthesis() -> Any:
+            try:
+                return synthesis_service.synthesize(
+                    text,
+                    phrase_id,
+                    pitch_targets=pitch_targets,
+                    calibration_id=calibration_id,
+                    bpm=bpm,
+                )
+            except TypeError as exc:
+                if "bpm" not in str(exc) and "unexpected keyword" not in str(exc):
+                    raise
+                # Custom/stub services without a bpm parameter.
+                return synthesis_service.synthesize(
+                    text,
+                    phrase_id,
+                    pitch_targets=pitch_targets,
+                    calibration_id=calibration_id,
+                )
+
+        audio = await run_in_threadpool(_run_synthesis)
+        soulx_prompt_id = getattr(audio, "soulx_prompt_id", None)
     except SynthesisDependencyError as exc:
         raise _error(
             _SYNTHESIS_DEPENDENCY_STATUS,
@@ -396,6 +552,12 @@ async def create_phrase_endpoint(body: PhraseCreate) -> Phrase:
             object_path=object_path,
             phrase_id=phrase_id,
             created_at=created_at,
+            calibration_id=calibration_id,
+            target_low_hz=audio.target_low_hz,
+            target_high_hz=audio.target_high_hz,
+            bpm=bpm,
+            synthesis_engine=engine,
+            soulx_prompt_id=soulx_prompt_id,
         )
         merged = {**inserted, "reference_audio_path": object_path}
         phrase = _row_to_phrase(merged)

@@ -29,7 +29,7 @@ yarn-error.*
 # macOS
 .DS_Store
 *.pem
-
+/data
 # local env files
 .env*.local
 .env
@@ -43,7 +43,7 @@ __pycache__/
 /.pytest_cache
 /.mypy_cache
 /.ruff_cache
-# generated Kokoro TTS smoke/preview output
+# generated intoned-synthesis preview/test output
 baseline_mit_*.wav
 backend/tests/*.wav
 # generated native folders

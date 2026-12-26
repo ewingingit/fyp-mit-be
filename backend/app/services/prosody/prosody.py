@@ -27,8 +27,8 @@ from typing import Final
 
 import numpy as np
 
-from .dtw_alignment import WarpingPath
-from .scoring import clamp_score
+from ..dtw_alignment.dtw_alignment import WarpingPath
+from ..scoring.scoring import clamp_score
 
 PROSODY_INTENSITY_SCALE: Final[float] = 8.0
 PROSODY_CALIBRATION_VERSION: Final[str] = "provisional-diagonal-linear-v1"

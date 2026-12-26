@@ -42,6 +42,7 @@ __all__ = [
     "Syllable",
     "SyllableStress",
     "TherapySession",
+    "VocalCalibration",
     "aggregate_session_summary",
     "get_syllable_count",
 ]
@@ -66,13 +67,18 @@ class Phrase(BaseModel):
     id: str
     text: str
     question_prompt: str
-    bpm: Literal[55] = BPM
+    bpm: int = BPM
     syllables: list[Syllable]
     syllable_onsets_ms: list[float]
     reference_f0_hz: list[float]
     reference_audio_path: str | None
     created_at: str
     syllable_count: int | None = None
+    calibration_id: str | None = None
+    target_low_hz: float | None = None
+    target_high_hz: float | None = None
+    synthesis_engine: str | None = None
+    soulx_prompt_id: str | None = None
 
     @model_validator(mode="after")
     def derive_syllable_count(self) -> Phrase:
@@ -81,6 +87,24 @@ class Phrase(BaseModel):
         if self.syllable_count is None:
             self.syllable_count = len(self.syllables)
         return self
+
+
+class VocalCalibration(BaseModel):
+    """Comfortable-pitch calibration: measured F0 + derived low/high targets."""
+
+    id: str
+    vowel: Literal["aah", "uhh"] = "aah"
+    f0_hz: float
+    low_hz: float
+    high_hz: float
+    interval_semitones: float = 3.0
+    voiced_ratio: float | None = None
+    stability_semitones: float | None = None
+    voiced_frame_count: int | None = None
+    recording_duration_ms: float | None = None
+    recording_path: str | None = None
+    extractor_version: str | None = None
+    created_at: str
 
 
 class AttemptResult(BaseModel):

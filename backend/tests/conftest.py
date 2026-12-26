@@ -18,9 +18,9 @@ if str(BACKEND_ROOT) not in sys.path:
 
 from backend.app.core.constants import API_V1_PREFIX, T_BEAT_MS  # noqa: E402
 from backend.app.routers import phrases as phrases_router_module  # noqa: E402
-from backend.app.services import intoned_synthesis as intoned_synthesis_module  # noqa: E402
-from backend.app.services.tts_base import SyntheticTts, TtsUnavailableError  # noqa: E402
-from backend.app.services.syllable_stress import SyllableStressService, HeuristicSyllabificationBackend  # noqa: E402
+from backend.app.services.intoned_synthesis import intoned_synthesis as intoned_synthesis_module  # noqa: E402
+from backend.app.services.soulx_singer.renderer import FakeSoulXRenderer  # noqa: E402
+from backend.app.services.create_sentence.syllable_stress import SyllableStressService, HeuristicSyllabificationBackend  # noqa: E402
 
 
 class FakePostgrestResponse:
@@ -132,11 +132,6 @@ class FakeSupabaseClient:
 
 
 @pytest.fixture
-def synthetic_tts() -> SyntheticTts:
-    return SyntheticTts()
-
-
-@pytest.fixture
 def stress_service() -> SyllableStressService:
     return SyllableStressService(backend=HeuristicSyllabificationBackend())
 
@@ -151,7 +146,7 @@ def app() -> FastAPI:
 @pytest.fixture
 def client(app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     fake_client = FakeSupabaseClient()
-    monkeypatch.setattr(phrases_router_module, "get_base_tts", lambda: SyntheticTts())
+    monkeypatch.setattr(phrases_router_module, "get_intoned_renderer", lambda: FakeSoulXRenderer())
     monkeypatch.setattr(phrases_router_module, "get_supabase_client", lambda: fake_client)
     monkeypatch.setattr(intoned_synthesis_module, "get_supabase_client", lambda: fake_client)
     return TestClient(app)

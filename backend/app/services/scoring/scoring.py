@@ -14,14 +14,14 @@ import math
 from collections.abc import Iterable, Mapping
 from typing import Final
 
-from ..constants import (
+from ...core.constants import (
     PHASE_3_4_PITCH_THRESHOLD,
     PHASE_3_4_PRONUNCIATION_THRESHOLD,
     PHASE_3_4_PROSODY_THRESHOLD,
     PHASE_5_PRONUNCIATION_THRESHOLD,
     PHASE_5_PROSODY_THRESHOLD,
 )
-from ..contracts import AttemptResult
+from ...models import AttemptResult
 
 SCORE_MIN: Final[float] = 0.0
 SCORE_MAX: Final[float] = 100.0

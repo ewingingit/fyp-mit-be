@@ -22,7 +22,7 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Literal, Protocol, runtime_checkable
 
-from ..constants import F_HIGH_HZ, F_LOW_HZ, T_BEAT_MS
+from ...core.constants import BPM, F_HIGH_HZ, F_LOW_HZ, T_BEAT_MS, beat_ms_for_bpm
 
 SyllableStress = Literal["low", "high"]
 
@@ -71,6 +71,7 @@ class SyllableSegment:
     onset_ms: float = 0.0
     word: str = ""
     is_function_word: bool = False
+    word_index: int = 0  # occurrence index within the phrase (0-based)
 
 
 @dataclass(frozen=True)
@@ -90,6 +91,7 @@ class SyllablePlan:
     text: str
     words: tuple[str, ...]
     syllables: tuple[SyllableSegment, ...]
+    bpm: float = float(BPM)
 
     @property
     def syllable_count(self) -> int:
@@ -105,16 +107,28 @@ class SyllabificationBackend(Protocol):
     def is_function_word(self, word: str) -> bool: ...
 
 
-def f0_for_stress(stress: SyllableStress) -> float:
-    """Map relative stress to the prototype melody F0 values."""
+def f0_for_stress(
+    stress: SyllableStress,
+    *,
+    low_hz: float = F_LOW_HZ,
+    high_hz: float = F_HIGH_HZ,
+) -> float:
+    """Map relative stress to a melody F0 value.
 
-    return F_HIGH_HZ if stress == "high" else F_LOW_HZ
+    Defaults to the prototype ``F_HIGH_HZ``/``F_LOW_HZ``; calibrated callers
+    supply their own ``low_hz``/``high_hz`` targets.
+    """
+
+    return high_hz if stress == "high" else low_hz
 
 
-def syllable_onsets_ms(syllable_count: int) -> list[float]:
-    """One syllable per beat at the prototype tempo: onset[i] = i * T_BEAT_MS."""
+def syllable_onsets_ms(syllable_count: int, bpm: float = BPM) -> list[float]:
+    """One syllable per beat: onset[i] = i * (60000 / bpm) ms, rounded to 0.1."""
 
-    return [round(i * T_BEAT_MS, 1) for i in range(syllable_count)]
+    # Preserve the exact reported contract at the default 55 BPM
+    # (T_BEAT_MS=1090.9); other tempos use exact 60000/bpm.
+    beat_ms = T_BEAT_MS if float(bpm) == float(BPM) else beat_ms_for_bpm(bpm)
+    return [round(i * beat_ms, 1) for i in range(syllable_count)]
 
 
 class HeuristicSyllabificationBackend:
@@ -254,10 +268,11 @@ class SyllableStressService:
     def backend(self) -> SyllabificationBackend:
         return self._backend
 
-    def plan(self, text: str) -> SyllablePlan:
+    def plan(self, text: str, bpm: float = BPM) -> SyllablePlan:
+        beat_ms_for_bpm(bpm)  # validate early; onsets derive from it below
         words = _tokenize_words(text)
         segments: list[SyllableSegment] = []
-        for word in words:
+        for word_index, word in enumerate(words):
             breakdown = self._backend.segment_word(word)
             is_function = _word_is_function_word(word, self._backend)
             for syllable_text, stressed in zip(breakdown.syllables, breakdown.stresses):
@@ -275,9 +290,10 @@ class SyllableStressService:
                         onset_ms=0.0,
                         word=word,
                         is_function_word=is_function,
+                        word_index=word_index,
                     )
                 )
-        onsets = syllable_onsets_ms(len(segments))
+        onsets = syllable_onsets_ms(len(segments), bpm=bpm)
         segments = [
             SyllableSegment(
                 text=segment.text,
@@ -285,10 +301,13 @@ class SyllableStressService:
                 onset_ms=onset,
                 word=segment.word,
                 is_function_word=segment.is_function_word,
+                word_index=segment.word_index,
             )
             for segment, onset in zip(segments, onsets)
         ]
-        return SyllablePlan(text=text, words=tuple(words), syllables=tuple(segments))
+        return SyllablePlan(
+            text=text, words=tuple(words), syllables=tuple(segments), bpm=float(bpm)
+        )
 
 
 def default_syllabification_backend() -> SyllabificationBackend:

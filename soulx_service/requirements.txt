@@ -1,0 +1,21 @@
+# SoulX-Singer GPU sidecar — Python 3.10 only (NEVER the backend venv).
+# Upstream pins per docs/soul-singerX.md section 3.6, plus the FastAPI shell.
+# Install inside the upstream SoulX conda/WSL env; this file is NOT merged into
+# backend/requirements.txt (the backend stays Python 3.12, CPU-only).
+torch==2.2.0
+torchaudio==2.2.0
+numpy<2.0.0
+nemo_toolkit==2.6.1
+funasr
+sageattention
+pyworld
+praat-parselmouth==0.4.7
+fastapi
+uvicorn
+
+# The upstream SoulX checkout already provides soundfile, librosa, scipy, etc.
+# (inference.py imports soundfile; build_prompt_metadata.py imports librosa).
+# build_prompt_metadata.py additionally needs phoneme dictionaries (small, pure
+# Python); install them in the sidecar env only:
+  cmudict
+  g2p-en

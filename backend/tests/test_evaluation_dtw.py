@@ -3,8 +3,8 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from backend.app.services.dtw_alignment import run_dtw
-from backend.app.services.pronunciation import pronunciation_calibration
+from backend.app.services.dtw_alignment.dtw_alignment import run_dtw
+from backend.app.services.pronunciation.pronunciation import pronunciation_calibration
 
 
 def test_dtw_diagonal_warped_monotonicity_clamp_and_real_librosa() -> None:
