@@ -3,9 +3,11 @@
 FastAPI backend for the prototype Melodic Intonation Therapy (MIT) workflow.
 
 The backend:
-- creates intoned reference audio for phrases with the local Kokoro-82M TTS pipeline (no cloud TTS, no synthesis-job workflow),
+- creates intoned reference audio for phrases with the local **SoulX-Singer** GPU sidecar (sole renderer; no cloud TTS, no synthesis-job workflow),
 - serves phrase list / reference audio,
-- starts therapy sessions and runs local DSP evaluation (ffmpeg/librosa/scipy/praat-parselmouth) for phase attempts 3-5.
+- starts therapy sessions and runs local DSP evaluation (ffmpeg/librosa/scipy) for phase attempts 3-5; `praat-parselmouth` is used for verification/analysis only, never synthesis.
+
+SoulX-Singer runs as a separate localhost GPU service (`soulx_service/`, Python 3.10 + CUDA). This backend stays Python 3.12 CPU-only and calls it over HTTP. When the sidecar is down, unreachable, or its model is not loaded, phrase synthesis returns **503 `SYNTHESIS_UNAVAILABLE`** — there is no automatic fallback.
 
 All API routes live under `/api/v1`. Interactive docs are at `/docs` when the server is running.
 
@@ -29,7 +31,7 @@ backend/
       phrases.py
     scripts/
       __init__.py
-      preview_kokoro_intoned.py
+      preview_soulx_intoned.py
       seed_premade_phrases.py
     services/
       audio_normalization.py
@@ -69,7 +71,7 @@ backend/
 - **Python 3.11+** (3.12 known-working); `pip`; a venv.
 - **ffmpeg + ffprobe** on PATH; required for Phase 3-5 attempt audio normalization. Override with `FFMPEG_BINARY` / `FFPROBE_BINARY`.
 - A **Supabase** project (URL + service role key) with the prototype schema applied.
-- **Kokoro-82M** (local): the first run downloads the model + voice from Hugging Face (`hexgrad/Kokoro-82M`) and caches it under `~/.cache/huggingface/hub/models--hexgrad--Kokoro-82M`. Requires internet once. Kokoro is the only production TTS engine; there is no cloud TTS or fabricated-audio fallback.
+- **SoulX-Singer GPU sidecar** (local): the sole intoned-synthesis renderer. It runs upstream SoulX-Singer in a separate Python 3.10 + CUDA environment (WSL2 Ubuntu or Docker), needs ~12 GB VRAM, and serves the model on `http://127.0.0.1:8010` with the checkpoint loaded once at startup. See [soulx_service/README.md](soulx_service/README.md) and [docs/soul-singerX.md](docs/soul-singerX.md) §10 for setup. There is no cloud TTS or fabricated-audio fallback; sidecar downtime returns 503 `SYNTHESIS_UNAVAILABLE`.
 
 ## Setup
 
@@ -92,19 +94,20 @@ Copy-Item .env.example .env
 |---|---|
 | `SUPABASE_URL` | Supabase project URL (all DB/storage endpoints) |
 | `SUPABASE_SERVICE_ROLE_KEY` | Server-only service-role key; never expose to clients |
-| `KOKORO_VOICE` | Kokoro voice pack name; unset = auto-selected from calibrated F0 (`am_adam` below 165 Hz low, else `af_heart`) |
-| `KOKORO_VOICE_PATH` | Optional local `.pt` voice pack; overrides `KOKORO_VOICE` and auto-selection |
-| `KOKORO_REPO_ID` | Hugging Face repo (default `hexgrad/Kokoro-82M`) |
-| `KOKORO_LANG_CODE` | `a` (American English) or `b` (British) |
-| `KOKORO_DEVICE` | `cpu` or `cuda`; unset = auto-detect |
-| `KOKORO_SPEED` | Base speed multiplier (default `0.7`, slower so Praat legato stretching stays modest) |
+| `SOULX_ENDPOINT` | GPU sidecar base URL (default `http://127.0.0.1:8010`) |
+| `SOULX_PROMPT_ID` | `auto` (pitch-tiered prompt selection) or an explicit prompt ID from `soulx_service/prompts/` |
+| `SOULX_CONTROL` | `melody` (default, per-frame F0 contour) or `score` (A/B only) |
+| `SOULX_CFG` | Classifier-free guidance scale (default `2.5`) |
+| `SOULX_TIMEOUT_S` | Per-request sidecar HTTP timeout in seconds (default `120`) |
 | `FFMPEG_BINARY`, `FFPROBE_BINARY` | ffmpeg/ffprobe executable paths (if not on PATH) |
 | `MIT_TEMP_DIR` | Scratch directory for attempt audio processing |
 | `CORS_ALLOWED_ORIGINS` | Comma-separated allowed browser origins |
 
+Sidecar-only settings (`SOULX_HOME`, `SOULX_MODEL_PATH`, `SOULX_PROMPTS_DIR`, `SOULX_DEVICE`, `SOULX_FP16`) live in the sidecar's own environment, not `backend/.env`. There are no synthesis-engine or fallback environment variables: SoulX-Singer is always used.
+
 ## Database
 
-Apply `supabase/migrations/20261208000000_mit_prototype.sql` (creates `phrases`, `therapy_sessions`, `phase_attempts`, private Storage buckets `phrases` and `recordings`, and RLS), then `supabase/migrations/20261219000000_vocal_calibration.sql` (adds `vocal_calibrations`, the nullable `phrases.calibration_id`/`target_low_hz`/`target_high_hz` columns, and the private `calibrations` bucket), then `supabase/migrations/20261221000000_legato_bpm_kokoro_voice.sql` (relaxes the fixed `bpm=55` check to 30–200 BPM and adds the nullable `vocal_calibrations.kokoro_voice` column). Migrations are not applied automatically.
+Apply `supabase/migrations/20261208000000_mit_prototype.sql` (creates `phrases`, `therapy_sessions`, `phase_attempts`, private Storage buckets `phrases` and `recordings`, and RLS), then `supabase/migrations/20261219000000_vocal_calibration.sql` (adds `vocal_calibrations`, the nullable `phrases.calibration_id`/`target_low_hz`/`target_high_hz` columns, and the private `calibrations` bucket), then `supabase/migrations/20261221000000_legato_bpm_kokoro_voice.sql` (relaxes the fixed `bpm=55` check to 30–200 BPM and adds the nullable `vocal_calibrations.kokoro_voice` legacy column), then `supabase/migrations/20261221000001_synthesis_engine.sql` (adds `phrases.synthesis_engine` and `phrases.soulx_prompt_id` for cache isolation), then `supabase/migrations/20261222000000_drop_kokoro_voice.sql` (drops the deprecated `vocal_calibrations.kokoro_voice` column). Migrations are not applied automatically.
 
 ## Start the server
 
@@ -124,7 +127,7 @@ From the repository root:
 python -m pytest
 ```
 
-The suite uses in-memory fake Supabase/storage clients and synthetic TTS; no real Supabase project, Kokoro model, or ffmpeg is required for the unit tests.
+The suite uses in-memory fake Supabase/storage clients and `FakeSoulXRenderer` (deterministic synthetic 24 kHz audio); no real Supabase project, SoulX sidecar/GPU, or ffmpeg is required for the unit tests.
 
 ## Seed pre-made phrases
 
@@ -134,19 +137,19 @@ python -m backend.app.scripts.seed_premade_phrases
 
 (or from `backend/`: `python -m app.scripts.seed_premade_phrases`)
 
-Seeds "I want water" and "Sleepy" with real intoned audio. Idempotent; requires Supabase + Kokoro + Praat.
+Seeds "I want water" and "Sleepy" with real intoned audio. Idempotent; requires Supabase + a running SoulX-Singer sidecar with `model_loaded: true`. If the sidecar is down or not loaded, seeding fails with `SYNTHESIS_UNAVAILABLE` (no fallback).
 
-## Preview Kokoro intoned audio
+## Preview SoulX intoned audio
 
 ```bash
-python -m backend.app.scripts.preview_kokoro_intoned --text "I want water"
+python -m backend.app.scripts.preview_soulx_intoned --text "I want water"
 ```
 
-(or from `backend/`: `python -m app.scripts.preview_kokoro_intoned`)
+(or from `backend/`: `python -m app.scripts.preview_soulx_intoned --fake`)
 
-Writes preview WAVs to a temporary output directory; never uploads or inserts rows.
+Writes preview WAVs to a temporary output directory; never uploads or inserts rows. By default it calls the real sidecar at `SOULX_ENDPOINT`; pass `--fake` to use the deterministic `FakeSoulXRenderer` without a sidecar.
 
-Options: `--comfortable-f0-hz HZ` renders against calibrated `low=HZ / high=+3 st` targets (and auto-selects the Kokoro voice); `--bpm N` (repeatable) renders at other tempos, e.g. `--bpm 45 --bpm 55 --bpm 75`; `--calibration-matrix` renders each text at 100/130.8/170/240 Hz across the requested BPMs for A/B listening.
+Options: `--comfortable-f0-hz HZ` renders against calibrated `low=HZ / high=+3 st` targets; `--bpm N` (repeatable) renders at other tempos, e.g. `--bpm 45 --bpm 55 --bpm 75`; `--calibration-matrix` renders each text at 100/130.8/170/240 Hz across the requested BPMs for A/B listening; `--output-dir DIR` chooses where WAVs are written.
 
 ## API summary
 
@@ -164,7 +167,7 @@ Options: `--comfortable-f0-hz HZ` renders against calibrated `low=HZ / high=+3 s
 | `GET /api/v1/attempts/{attempt_id}` | Attempt result / scores |
 | `POST /api/v1/attempts/{attempt_id}/override` | Clinician override of pass/overridden only |
 
-There are no synthesis-jobs endpoints; phrase creation is synchronous (create + synthesize + cache in one request).
+There are no synthesis-jobs endpoints; phrase creation is synchronous (create + synthesize + cache in one request, running the sidecar call in a threadpool). Sidecar unavailable/not loaded → **503 `SYNTHESIS_UNAVAILABLE`**; bad output or failed verification → **500 `SYNTHESIS_FAILED`** (no phrase row is kept ready).
 
 ### Request parameters by endpoint
 
@@ -180,7 +183,7 @@ JSON body (`PhraseCreate`); only `text` is required:
 |---|---|---|---|
 | `text` | string | **yes** | Phrase to intone (whitespace-collapsed); non-empty, ≤200 chars, ≤32 syllables |
 | `question_prompt` | string \| null | no | Clinician prompt shown with the phrase; omit/null/blank → `"What would you like to say?"`; ≤500 chars |
-| `calibration_id` | string (UUID) \| null | no | `data.id` from `POST /calibrations`; renders at that patient's low/high F0 targets and auto-selected voice. Omit for the default 130.8/155.6 Hz melody. Unknown/malformed → 404 `CALIBRATION_NOT_FOUND` |
+| `calibration_id` | string (UUID) \| null | no | `data.id` from `POST /calibrations`; renders at that patient's low/high F0 targets (and auto-selects the pitch-tiered SoulX prompt). Omit for the default 130.8/155.6 Hz melody. Unknown/malformed → 404 `CALIBRATION_NOT_FOUND` |
 | `bpm` | number | no | Tempo, 30–200; omit → 55 |
 
 Minimal (default melody/tempo):
@@ -196,7 +199,7 @@ Calibrated:
   "bpm": 55
 }
 ```
-Response is the stored `Phrase` (`id`, `bpm`, `syllables`, `syllable_onsets_ms`, `reference_f0_hz`, `reference_audio_path`, …) — save `id` as `phrase_id` for sessions.
+Response is the stored `Phrase` (`id`, `bpm`, `syllables`, `syllable_onsets_ms`, `reference_f0_hz`, `reference_audio_path`, `synthesis_engine: "soulx"`, `soulx_prompt_id`, …) — save `id` as `phrase_id` for sessions.
 
 #### `GET /api/v1/phrases`
 No parameters. Returns a list of `Phrase` objects.
@@ -260,46 +263,46 @@ Path param `attempt_id` only — **no request body or fields**. Sets `passed=tru
 
 ## Data flow
 
-- **Vocal calibration** (`POST /api/v1/calibrations`): the client records a sustained "aahh"/"uhhh"; the backend normalizes it to 16 kHz mono WAV (ffmpeg), measures the comfortable F0 with `librosa.pyin` (robust median + stability checks; requires ≥30 voiced frames and rejects octave-cluster/creaky tracks), derives `low_hz = f0` and `high_hz = low_hz * 2^(3/12)` (+3 semitones), logs/records the auto-selected Kokoro voice, uploads the WAV to the private `calibrations` bucket, and inserts a `vocal_calibrations` row.
-- **Phrase creation** (`POST /api/v1/phrases`): syllabify + lexical stress (`services/syllable_stress.py`), synthesize base speech with Kokoro at the slower default speed 0.7 and a voice auto-selected from the calibrated F0 unless `KOKORO_VOICE`/`KOKORO_VOICE_PATH` pins one (`services/tts_base.py` -> `services/intoned_synthesis.py`, run in a threadpool), anti-aliased-resample 24 kHz → 16 kHz, then render each syllable legato-style: the vowel nucleus (from phoneme alignments; uniform fallback) is Praat-stretched to fill ~92% of its beat while consonants stay near natural speed, and pitch uses a shaped contour (60 ms onset glide + ±8¢ micro-variation centred on the target) instead of a flat tier. Hann cross-fades smooth the active syllable boundaries; syllable onsets stay on the beat grid (default 55 BPM, overridable per request with `bpm`). Verification requires the steady-state core median within ±35¢ of target, ≥70% of core frames within ±50¢, and ≥20% voiced coverage per slot. Renders a 16 kHz mono 16-bit PCM WAV (exactly N beats), uploads it to the private `phrases` storage bucket, then inserts the phrase row (syllables, onsets, F0, bpm, reference audio path). An identical existing render (same text/bpm/calibration/prompt) is reused instead of re-synthesizing. Per-syllable targets default to `F_LOW_HZ=130.8` / `F_HIGH_HZ=155.6`; when `calibration_id` is supplied, they use the calibration's low/high targets instead (and the phrase row stores `calibration_id`, `target_low_hz`, `target_high_hz`).
+- **Vocal calibration** (`POST /api/v1/calibrations`): the client records a sustained "aahh"/"uhhh"; the backend normalizes it to 16 kHz mono WAV (ffmpeg), measures the comfortable F0 with `librosa.pyin` (robust median + stability checks; requires ≥30 voiced frames and rejects octave-cluster/creaky tracks), derives `low_hz = f0` and `high_hz = low_hz * 2^(3/12)` (+3 semitones), uploads the WAV to the private `calibrations` bucket, and inserts a `vocal_calibrations` row.
+- **Phrase creation** (`POST /api/v1/phrases`): syllabify + lexical stress (`services/syllable_stress.py`), pick per-syllable F0 targets (default `F_LOW_HZ=130.8` / `F_HIGH_HZ=155.6`, or the calibration's `low_hz`/`high_hz` when `calibration_id` is supplied), then build SoulX-Singer score metadata (`services/soulx_singer/score.py` + `phonemes.py`: per-syllable `en_` phonemes, boundary-aware legato durations, nearest-MIDI `note_pitch`, and a 50 fps F0 contour with 40–80 ms S-curve glides over a flat steady-state core). Select a pitch-tiered clinician prompt (`SOULX_PROMPT_ID=auto` → closest to the calibrated midpoint) and deterministic seed, then call the GPU sidecar via `HttpSoulXRenderer` in a threadpool. Decode its 24 kHz WAV, anti-aliased-resample to 16 kHz, trim/pad to exactly N beats with a cosine micro-fade, normalize loudness, and run the shared verifier (`verify_rendered_phrase()`; `praat-parselmouth` is used for F0 verification/analysis only). Verification requires the steady-state core median within ±35¢ of target, ≥70% of core frames within ±50¢, and ≥20% voiced coverage per slot. Upload the 16 kHz mono 16-bit PCM WAV to the private `phrases` storage bucket, then insert the phrase row (syllables, onsets, F0, bpm, reference audio path, `synthesis_engine='soulx'`, `soulx_prompt_id`). An identical existing render (same text/bpm/calibration/targets/prompt/engine/`soulx_prompt_id`) is reused instead of re-synthesizing. Sidecar down/not loaded → 503 `SYNTHESIS_UNAVAILABLE`; bad audio/verification failure → 500 `SYNTHESIS_FAILED` with no ready phrase row.
 - **Attempts** (Phases 3-5): submit a recording (multipart `recording` + JSON `metadata`: `phase_number`, `attempt_number`, `tap_timestamps_ms`, trim window). The recording is validated (decode, duration, trim) and normalized to 16 kHz mono 16-bit PCM. Scoring runs in the background: ffmpeg/librosa/scipy DSP - pronunciation (MFCC + DTW alignment over reference-active syllable windows), prosody (DTW warping-path deviation), pitch (per-syllable F0 via pyin vs. the reference contour; Phases 3/4 only). Phase gates (pronunciation/prosody >= 80 for Phases 3-5; pitch >= 60 for Phases 3/4; Phase 5 pitch exempt). Failed evaluations are stored as `evaluation_status='failed'` with an error code/message; scores are never invented.
 - **Override** only changes `passed` + `overridden`; it never changes measured DSP scores.
 
 ## Tuning the generated sentence (intoned reference audio)
 
-The "sentence generated" is the intoned reference WAV produced for each phrase (55 BPM by default; pass `bpm` on `POST /api/v1/phrases` or `synthesize(..., bpm=...)` for other tempos). It is synthesized when you call `POST /api/v1/phrases` (Kokoro + Praat run in a threadpool so the event loop is not blocked). Adjust the files, functions, variables, and constants below to change what that sentence sounds like, how it is timed, or which syllables get the high/low melody notes.
+The "sentence generated" is the intoned reference WAV produced for each phrase (55 BPM by default; pass `bpm` on `POST /api/v1/phrases` or `synthesize(..., bpm=...)` for other tempos). It is synthesized when you call `POST /api/v1/phrases`: the backend builds SoulX-Singer score metadata and calls the GPU sidecar in a threadpool so the event loop is not blocked. Adjust the files, functions, variables, and constants below to change what that sentence sounds like, how it is timed, or which syllables get the high/low melody notes.
 
 ### 1. Which sentence gets generated — the phrase text
-- Input: the `text` field in the `POST /api/v1/phrases` request body. It is normalized (whitespace collapsed) and must be non-empty in `backend/app/services/intoned_synthesis.py::IntonedSynthesisService.synthesize`.
+- Input: the `text` field in the `POST /api/v1/phrases` request body. It is normalized (whitespace collapsed) and must be non-empty in `backend/app/services/intoned_synthesis/intoned_synthesis.py::IntonedSynthesisService.synthesize`.
 
-### 2. Base speech (Kokoro TTS) — `backend/app/services/tts_base.py`
-- `KokoroTts.synthesize(text, voice=None, speed=None)` — renders base speech via the local Kokoro pipeline; `get_base_tts()` builds it from environment variables at startup. `voice`/`speed` optionally override per call.
-- `KOKORO_SPEED` env var (default `0.7`, `KOKORO_DEFAULT_SPEED`) — base speed multiplier (`_resolve_speed`); slower native speech means Praat needs less stretching for legato fill.
-- `KOKORO_VOICE` env var (unset by default) — Kokoro voice pack name (`_voice_argument`). When unset (and no `KOKORO_VOICE_PATH`), intoned synthesis auto-selects via `select_kokoro_voice(low_hz, high_hz)`: `am_adam` for calibrated `low_hz < 165`, else `af_heart` (`KOKORO_VOICE_SPLIT_HZ=165.0`); a warning is logged when the implied pitch shift exceeds 6 semitones.
-- `KOKORO_VOICE_PATH` env var — optional local `.pt` voice pack; overrides `KOKORO_VOICE`.
-- `KOKORO_REPO_ID` env var (default `hexgrad/Kokoro-82M`) — Hugging Face model repo.
-- `KOKORO_LANG_CODE` env var (`a` = American English, `b` = British English).
-- `KOKORO_DEVICE` env var (`cpu` or `cuda`; unset = Kokoro auto-select).
-- Constant: `KOKORO_SAMPLE_RATE_HZ = 24_000` — Kokoro source sample rate; resampled to 16 kHz during intoned rendering.
+### 2. SoulX-Singer renderer — `backend/app/services/soulx_singer/` + `soulx_service/`
+- `renderer.py` — `IntonedRenderer` protocol, `HttpSoulXRenderer` (stdlib HTTP client for `POST {SOULX_ENDPOINT}/v1/synthesize`), `FakeSoulXRenderer` (deterministic 24 kHz synthetic output for tests/previews), `get_intoned_renderer()`, `select_soulx_prompt()`, and `derive_deterministic_seed()`.
+- `score.py::build_soulx_metadata(plan, pitch_targets, bpm, ...)` — pure builder for the one-segment SoulX metadata JSON (boundary-aware legato durations, nearest-MIDI `note_pitch`, `note_type`, and 50 fps `f0` contour with 40–80 ms S-curve glides).
+- `phonemes.py` — CMU/g2p ARPAbet → per-syllable `en_` hyphen-joined phoneme units with stress digits and strict syllable-count validation.
+- `SOULX_ENDPOINT` env var (default `http://127.0.0.1:8010`) — sidecar base URL; `get_intoned_renderer()` reads it plus `SOULX_TIMEOUT_S` (default `120`).
+- `SOULX_PROMPT_ID` env var (`auto` or explicit prompt ID) — `auto` picks the pitch-tiered clinician prompt closest to the patient's calibrated midpoint (`clinician_low` ~110 Hz, `clinician_mid` ~170 Hz, `clinician_high` ~240 Hz).
+- `SOULX_CONTROL` env var — `melody` (default, per-frame `f0` contour) or `score` (A/B only).
+- `SOULX_CFG` env var — classifier-free guidance scale (default `2.5`).
+- Sidecar service: `soulx_service/app.py` (see [soulx_service/README.md](soulx_service/README.md)) loads the model once at startup (FP16 on CUDA), serializes inference with a single-flight lock, and returns 24 kHz mono WAV. It runs in its own Python 3.10 GPU environment (`SOULX_HOME`, `SOULX_MODEL_PATH`, `SOULX_PROMPTS_DIR`, `SOULX_DEVICE`, `SOULX_FP16` live there). If the sidecar is down, unreachable, busy, or not loaded, `POST /api/v1/phrases` returns **503 `SYNTHESIS_UNAVAILABLE`** (there is no fallback renderer).
+- Constant: `SOULX_SAMPLE_RATE_HZ = 24_000` — SoulX output rate; resampled to 16 kHz during intoned rendering.
 - Environment file: `backend/.env` (see the "Environment variables" table for the full list).
 
 ### 3. Syllable split + lexical stress (which syllables are high vs low) — `backend/app/services/syllable_stress.py`
 - `SyllableStressService.plan(text, bpm=BPM)` — tokenizes, syllabifies, assigns lexical stress, applies the function-word rule, and assigns per-syllable onsets (`syllable_onsets_ms(count, bpm)`; onset i = i × 60000/bpm ms, with the exact reported `T_BEAT_MS` at the default 55 BPM). The plan also records `bpm`.
-- `f0_for_stress(stress)` — maps `"high"` → `F_HIGH_HZ` and `"low"` → `F_LOW_HZ`.
+- `f0_for_stress(stress)` — maps `"high"` → `F_HIGH_HZ` and `"low"` → `F_LOW_HZ` (or the calibrated pair).
 - `FUNCTION_WORDS` frozenset — words forced to `"low"` regardless of CMU/g2p lexical stress (articles, pronouns, prepositions, etc.).
 - `CONTRACTION_FUNCTION_WORDS` — contraction variants forced to low.
 - `CMU_VOWELS`, `PRIMARY_STRESS`, `SECONDARY_STRESS`, `UNSTRESSED` — ARPAbet vowel/stress digit handling.
 - `default_syllabification_backend()` — selects `cmudict` → `g2p_en` → deterministic heuristic fallback per word.
 
-### 4. Pitch melody + beat timing (the intonation) — `backend/app/services/intoned_synthesis.py` + `backend/app/core/constants.py`
-- `BPM = 55` and `T_BEAT_MS = 1090.9` are the defaults — one syllable per beat; output duration is exactly N beats. Tempo is parameterized end-to-end: `beat_ms_for_bpm(bpm)` / `beat_seconds_for_bpm(bpm)` in `core/constants.py`, threaded through `plan()`, `synthesize(..., bpm=...)`, rendering, and verification (per-request `bpm` on `POST /api/v1/phrases`, 30–200).
+### 4. Pitch melody + beat timing (the intonation) — `backend/app/services/soulx_singer/score.py` + `backend/app/services/intoned_synthesis/intoned_synthesis.py` + `backend/app/core/constants.py`
+- `BPM = 55` and `T_BEAT_MS = 1090.9` are the defaults — one syllable per beat; output duration is exactly N beats. Tempo is parameterized end-to-end: `beat_ms_for_bpm(bpm)` / `beat_seconds_for_bpm(bpm)` in `core/constants.py`, threaded through `plan()`, `synthesize(..., bpm=...)`, metadata building, and verification (per-request `bpm` on `POST /api/v1/phrases`, 30–200).
 - `F_LOW_HZ = 130.8` (C3) and `F_HIGH_HZ = 155.6` (Eb3) — the two default melody notes; `f0_for_stress` picks one per syllable stress (or the calibrated pair).
-- `IntonedSynthesisService.synthesize(text, phrase_id, pitch_targets=None, calibration_id=None, bpm=BPM)` — orchestrates voice selection → base speech → span extraction → per-syllable legato retarget → beat-grid placement → WAV encode → verification. Retries fall back meaningfully: phoneme vowel-aware → energy alignment + uniform stretch → phoneme alignment at a gentler 85% fill.
-- `render_retargeted_syllable(..., target_duration_seconds=None, previous_f0_hz=None, vowel_span_seconds=None)` — Praat per-syllable retarget with legato fill: stretches to the target duration (vowel nucleus only when `vowel_span_seconds` is given, consonants capped, vowel capped at 4.0×; uniform otherwise), compresses over-long syllables to fit, and applies a shaped PitchTier via `_praat_retarget_shaped_f0` (60 ms glide from `previous_f0_hz` onto the target + ±8¢ micro-variation; `_praat_retarget_constant_f0` remains as a compatible alias).
-- `_render_intoned_samples(..., bpm=BPM, vowel_aware=True, fill_ratio=LEGATO_FILL_RATIO)` — places processed syllables onto the exact N-beat grid (target fill 92% of each beat), applies capped RMS matching across syllables and Hann raised-cosine fades at the active syllable boundaries (onsets unchanged).
-- `verify_rendered_phrase(..., bpm=BPM)` — enforces beat-grid onsets at the given tempo, exact N-beat duration, and pitch accuracy on the rendered output: steady-state core median within ±35¢, ≥70% of core frames within ±50¢, and ≥20% voiced coverage per slot.
-- Module constants in `intoned_synthesis.py`: `PITCH_FLOOR_HZ=60.0`, `PITCH_CEILING_HZ=500.0`, `CROSS_FADE_MS=20.0` (tail), `CROSS_FADE_IN_MS=12.0` (head, keeps plosive attacks crisp), `ONSET_GLIDE_MS=60.0`, `MICRO_VARIATION_CENTS=8.0`, `MIN_SYLLABLE_ACTIVE_SECONDS=0.03`, `PRAAT_MIN_ANALYSIS_SECONDS=0.12`, `_F0_TOLERANCE_CENTS=50.0`, `_F0_MEDIAN_TOLERANCE_CENTS=35.0`.
-- Legato constants in `core/constants.py`: `LEGATO_FILL_RATIO=0.92`, `MAX_VOWEL_STRETCH_RATIO=4.0`, `MAX_CONSONANT_STRETCH_RATIO=1.25`, `KOKORO_DEFAULT_SPEED=0.7`, `KOKORO_VOICE_MALE="am_adam"`, `KOKORO_VOICE_FEMALE="af_heart"`, `KOKORO_VOICE_SPLIT_HZ=165.0`.
+- `IntonedSynthesisService.synthesize(text, phrase_id, pitch_targets=None, calibration_id=None, bpm=BPM)` — orchestrates plan → F0 targets → SoulX metadata build → renderer/sidecar call → 24 kHz → 16 kHz resample → exact-beat trim/pad with cosine micro-fade → loudness normalization → WAV encode → shared verification.
+- Score builder: boundary-aware legato durations (`fill_ratio=1.0` mid-word with no `<SP>`, `0.92–0.95` at word/phrase boundaries plus `<SP>`), nearest-MIDI `note_pitch`, and a 50 fps `f0` contour with 40–80 ms S-curve glides while the middle 70–80% of each syllable stays flat at the target.
+- `verify_rendered_phrase(..., bpm=BPM)` — enforces beat-grid onsets at the given tempo, exact N-beat duration, and pitch accuracy on the rendered output: steady-state core median within ±35¢, ≥70% of core frames within ±50¢, and ≥20% voiced coverage per slot. F0 measurement uses `praat-parselmouth` for verification/analysis only.
+- Verification constants in `intoned_synthesis.py`: `PITCH_FLOOR_HZ=60.0`, `PITCH_CEILING_HZ=500.0`, `MIN_SYLLABLE_ACTIVE_SECONDS=0.03`, `PRAAT_MIN_ANALYSIS_SECONDS=0.12`, `_F0_TOLERANCE_CENTS=50.0`, `_F0_MEDIAN_TOLERANCE_CENTS=35.0`, `_MIN_CORE_F0_COVERAGE=0.70`, `_MIN_VOICED_COVERAGE=0.20`, `_RMS_REFERENCE=0.18`.
+- Score/layout constants: `LEGATO_FILL_RATIO=0.92` in `core/constants.py`; `SOULX_SAMPLE_RATE_HZ=24000`, `SOULX_HOP_SIZE=480`, `FRAMES_PER_SECOND=50` in `services/soulx_singer/score.py`; `SOULX_PROMPT_ID` tiers `clinician_low=110.0`, `clinician_mid=170.0`, `clinician_high=240.0` in `services/soulx_singer/renderer.py`.
 
 ### 6. Vocal calibration (optional per-phrase melody targets)
 
@@ -310,14 +313,14 @@ By default, every phrase is rendered with the fixed two-note melody `F_LOW_HZ=13
 - When `calibration_id` is omitted, `F_LOW_HZ`/`F_HIGH_HZ` remain the defaults (backward compatible).
 - Related constants in `backend/app/core/constants.py`: `MELODY_INTERVAL_SEMITONES=3.0`, `CALIBRATION_F0_MIN_HZ=65.0`, `CALIBRATION_F0_MAX_HZ=330.0`, `CALIBRATION_STORAGE_BUCKET="calibrations"`, `CALIBRATION_OBJECT_PATH_TEMPLATE="{calibration_id}/vowel.wav"`.
 - The comfortable-pitch DSP lives in `backend/app/services/vocal_calibration/comfortable_pitch.py` (pyin median + stability/voiced checks; `MIN_VOICED_FRAMES=30` ≈300 ms, plus rejection of bimodal tracks with a strong +12 st octave cluster); the calibration repository and API are `backend/app/services/vocal_calibration/repository.py` and `backend/app/routers/calibrations.py`.
-- The selected Kokoro voice for a calibration (`ComfortablePitchResult.kokoro_voice`, auto-selected from `low_hz`) is logged at calibration time and stored in `vocal_calibrations.kokoro_voice` when the 2026-12-21 migration is applied; phrase synthesis re-derives the same voice from the phrase's targets unless a voice is pinned by env.
+- The SoulX clinician prompt tier for a phrase is auto-selected from the phrase's targets (`select_soulx_prompt`: closest of `clinician_low` ~110 Hz / `clinician_mid` ~170 Hz / `clinician_high` ~240 Hz to the calibrated midpoint unless `SOULX_PROMPT_ID` pins one) and stored as `soulx_prompt_id` on the phrase row.
 
 No new environment variables are required for calibration; it reuses `MIT_TEMP_DIR` and the existing Supabase storage/DB credentials.
 
 ### 5. Output audio format — `backend/app/core/constants.py`
 - `AUDIO_SAMPLE_RATE_HZ = 16_000`, `AUDIO_CHANNELS = 1`, `AUDIO_SAMPLE_WIDTH_BITS = 16` — the rendered WAV contract (16 kHz mono 16-bit PCM).
 - `REFERENCE_OBJECT_PATH_TEMPLATE = "{phrase_id}/ref_55bpm.wav"` — storage object path for the generated reference audio (kept for all tempos; the phrase row's `bpm` column records the actual tempo).
-- `resample_to_sample_rate(...)` in `services/create_sentence/audio_utils.py` — anti-aliased 24 kHz → 16 kHz conversion via `scipy.signal.resample_poly` (linear-interpolation fallback), preserving exact duration.
+- `resample_to_sample_rate(...)` in `services/create_sentence/audio_utils.py` — anti-aliased 24 kHz → 16 kHz conversion of the SoulX sidecar output via `scipy.signal.resample_poly` (linear-interpolation fallback), preserving exact duration.
 - `DEFAULT_QUESTION_PROMPT = "What would you like to say?"` — fallback `question_prompt` metadata when phrase creation omits it.
 
 ### What does NOT affect the generated sentence
@@ -328,4 +331,4 @@ No new environment variables are required for calibration; it reuses `MIT_TEMP_D
 
 ## Error shape
 
-All API errors use `{detail: {code, message}}` with a stable machine-readable `code` (e.g. `INVALID_PHRASE`, `PHRASE_NOT_READY`, `SYNTHESIS_UNAVAILABLE`).
+All API errors use `{detail: {code, message}}` with a stable machine-readable `code` (e.g. `INVALID_PHRASE`, `PHRASE_NOT_READY`, `SYNTHESIS_UNAVAILABLE`, `SYNTHESIS_FAILED`). Synthesis error mapping: sidecar unavailable/unreachable/busy/not loaded → **503 `SYNTHESIS_UNAVAILABLE`**; bad sidecar output, phoneme/metadata failure, or verification failure → **500 `SYNTHESIS_FAILED`** (no phrase row is marked ready).

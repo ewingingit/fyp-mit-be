@@ -23,7 +23,7 @@ from backend.app.services.create_sentence.syllable_stress import (
     HeuristicSyllabificationBackend,
     SyllableStressService,
 )
-from backend.app.services.tts_base.tts_base import SyntheticTts
+from backend.app.services.soulx_singer.renderer import FakeSoulXRenderer
 from backend.app.services.vocal_calibration.comfortable_pitch import PitchTargets
 
 SR = 16_000
@@ -31,8 +31,8 @@ SR = 16_000
 
 def rendered_reference() -> tuple[np.ndarray, PhraseReferenceMetadata]:
     service = IntonedSynthesisService(
-        tts=SyntheticTts(),
         stress_service=SyllableStressService(backend=HeuristicSyllabificationBackend()),
+        renderer=FakeSoulXRenderer(),
     )
     rendered = service.synthesize("I want water", "evaluation-test")
     samples, sample_rate = decode_wav_bytes(rendered.wav_bytes)
@@ -193,8 +193,8 @@ def test_pitch_scoring_transposition_invariant_with_calibrated_reference() -> No
     # are compared in semitones relative to the same fixed origin.
     low, high = 98.0, 98.0 * 2 ** (3 / 12)
     service = IntonedSynthesisService(
-        tts=SyntheticTts(),
         stress_service=SyllableStressService(backend=HeuristicSyllabificationBackend()),
+        renderer=FakeSoulXRenderer(),
     )
     rendered = service.synthesize(
         "I want water", "calibrated-eval", pitch_targets=PitchTargets(low_hz=low, high_hz=high)

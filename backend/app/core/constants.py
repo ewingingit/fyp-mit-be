@@ -37,20 +37,6 @@ BEAT_TOLERANCE_MS: Final[float] = 250.0
 LEGATO_FILL_RATIO: Final[float] = 0.92
 """Fraction of each beat filled by active syllable audio (90-95% target)."""
 
-MAX_VOWEL_STRETCH_RATIO: Final[float] = 4.0
-"""Hard cap on single-vowel-nucleus time-stretch to avoid metallic artifacts."""
-
-MAX_CONSONANT_STRETCH_RATIO: Final[float] = 1.25
-"""Consonants may lengthen only lightly; the vowel absorbs legato fill."""
-
-KOKORO_DEFAULT_SPEED: Final[float] = 0.7
-"""Slower native Kokoro rate so Praat legato stretching stays modest."""
-
-KOKORO_VOICE_FEMALE: Final[str] = "af_heart"
-KOKORO_VOICE_MALE: Final[str] = "am_adam"
-KOKORO_VOICE_SPLIT_HZ: Final[float] = 165.0
-"""Calibrated ``low_hz`` below this uses a male Kokoro voice; at/above female."""
-
 
 def beat_ms_for_bpm(bpm: float = BPM) -> float:
     """Milliseconds per beat for ``bpm`` (``60000 / bpm``), validated finite."""

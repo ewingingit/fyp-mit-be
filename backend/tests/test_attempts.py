@@ -18,15 +18,15 @@ from backend.app.services.create_sentence.syllable_stress import (
     HeuristicSyllabificationBackend,
     SyllableStressService,
 )
-from backend.app.services.tts_base.tts_base import SyntheticTts
+from backend.app.services.soulx_singer.renderer import FakeSoulXRenderer
 
 SR = 16_000
 
 
 def rendered_reference() -> tuple[bytes, list[float], list[float], int]:
     service = IntonedSynthesisService(
-        tts=SyntheticTts(),
         stress_service=SyllableStressService(backend=HeuristicSyllabificationBackend()),
+        renderer=FakeSoulXRenderer(),
     )
     rendered = service.synthesize("I want water", "attempts-test")
     return (

@@ -194,8 +194,8 @@ class HttpSoulXRenderer:
 class FakeSoulXRenderer:
     """Deterministic 24 kHz synthetic renderer for tests and offline previews.
 
-    Mirrors the spirit of ``SyntheticTts`` in ``tts_base.py`` but emits 24 kHz
-    harmonic vowel-like syllables whose per-syllable F0 tracks the metadata's
+    Emits 24 kHz harmonic vowel-like syllables whose per-syllable F0 tracks
+    the metadata's
     exact target frequencies (read from the ``f0`` contour's flat middle, falling
     back to ``note_pitch``), so the output passes ``verify_rendered_phrase()``
     after the normal 24k->16k resample + ``fit_exact_beats`` pipeline.
@@ -314,6 +314,14 @@ def _synthesize_syllable(
         ramp = np.arange(1, fade + 1, dtype=np.float64) / float(fade + 1)
         envelope[:fade] = 0.5 - 0.5 * np.cos(math.pi * ramp)
         envelope[-fade:] = 0.5 + 0.5 * np.cos(math.pi * ramp)
+
+    # Natural vowel decay: amplitude falls from full at the onset toward a lower
+    # sustain level at the tail, giving the render the amplitude dynamics of real
+    # speech (the evaluation VAD rejects flat/stationary tones).  Frequency is
+    # untouched, so pitch verification is unaffected.
+    if count > 2 * fade:
+        position = np.arange(count, dtype=np.float64) / float(max(1, count - 1))
+        envelope *= 1.0 - 0.55 * np.clip((position - 0.15) / 0.85, 0.0, 1.0)
 
     signal *= envelope
     peak = float(np.max(np.abs(signal))) if signal.size else 0.0

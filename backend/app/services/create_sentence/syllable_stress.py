@@ -71,6 +71,7 @@ class SyllableSegment:
     onset_ms: float = 0.0
     word: str = ""
     is_function_word: bool = False
+    word_index: int = 0  # occurrence index within the phrase (0-based)
 
 
 @dataclass(frozen=True)
@@ -271,7 +272,7 @@ class SyllableStressService:
         beat_ms_for_bpm(bpm)  # validate early; onsets derive from it below
         words = _tokenize_words(text)
         segments: list[SyllableSegment] = []
-        for word in words:
+        for word_index, word in enumerate(words):
             breakdown = self._backend.segment_word(word)
             is_function = _word_is_function_word(word, self._backend)
             for syllable_text, stressed in zip(breakdown.syllables, breakdown.stresses):
@@ -289,6 +290,7 @@ class SyllableStressService:
                         onset_ms=0.0,
                         word=word,
                         is_function_word=is_function,
+                        word_index=word_index,
                     )
                 )
         onsets = syllable_onsets_ms(len(segments), bpm=bpm)
@@ -299,6 +301,7 @@ class SyllableStressService:
                 onset_ms=onset,
                 word=segment.word,
                 is_function_word=segment.is_function_word,
+                word_index=segment.word_index,
             )
             for segment, onset in zip(segments, onsets)
         ]

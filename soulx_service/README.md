@@ -2,10 +2,12 @@
 
 Localhost FastAPI appliance that wraps upstream
 [SoulX-Singer](https://github.com/Soul-AILab/SoulX-Singer) zero-shot SVS for the
-MIT intoned-sentence pipeline. This is a **separate GPU service**: run it in the
-upstream SoulX **Python 3.10** WSL2/Docker environment, never the backend venv
-(Python 3.12, CPU-only). The Windows FastAPI backend calls it over
-`http://127.0.0.1:8010`.
+MIT intoned-sentence pipeline. SoulX-Singer is the **sole renderer** for intoned
+phrases: when this sidecar is unavailable or its model is not loaded, phrase
+synthesis fails with `503 SYNTHESIS_UNAVAILABLE` (there is no fallback renderer).
+This is a **separate GPU service**: run it in the upstream SoulX **Python 3.10**
+WSL2/Docker environment, never the backend venv (Python 3.12, CPU-only). The
+Windows FastAPI backend calls it over `http://127.0.0.1:8010`.
 
 ## Requirements
 
@@ -32,6 +34,12 @@ python tools/build_prompt_metadata.py \
     --text "I want water" \
     --index clinician_mid \
     --out prompts/clinician_mid/prompt.json
+```
+```bash
+python tools/build_prompt_metadata.py --wav prompts/clinician_high/prompt.wav --text "I want water. I am hungry. I love you" --index clinician_high --out prompts/clinician_high/prompt.json
+python tools/build_prompt_metadata.py --wav prompts/clinician_mid/prompt.wav --text "I want to eat. I am hungry. I love you" --index clinician_mid --out prompts/clinician_mid/prompt.json
+python tools/build_prompt_metadata.py --wav prompts/clinician_low/prompt.wav --text "I want to eat. Give me my shirt. Where are you." --index clinician_low --out prompts/clinician_low/prompt.json
+
 ```
 
 `prompt_id` is the folder name (for example `clinician_mid`). The sidecar
@@ -173,9 +181,8 @@ Example busy/not-ready response:
 
 ## Backend phrase API (caller contract)
 
-When `MIT_SYNTHESIS_ENGINE=soulx`, the backend builds SoulX metadata from the
-phrase plan and calls this sidecar. The backend still exposes the same phrase
-API.
+The backend builds SoulX metadata from the phrase plan and calls this sidecar
+for every phrase render. The backend still exposes the same phrase API.
 
 ### `POST /api/v1/phrases`
 
@@ -241,19 +248,20 @@ Returns generated reference audio as `audio/wav` stream (backend-mediated; no
 public/signed Supabase URL). Errors: `404 PHRASE_NOT_FOUND`,
 `404 REFERENCE_AUDIO_NOT_READY`, `500 STORAGE_AUDIO_UNAVAILABLE`.
 
-## Backend env (SoulX mode)
+## Backend env (SoulX-only)
 
 Set in `backend/.env` (backend process):
 
 ```dotenv
-MIT_SYNTHESIS_ENGINE=soulx
 SOULX_ENDPOINT=http://127.0.0.1:8010
 SOULX_PROMPT_ID=auto
 SOULX_CONTROL=melody
 SOULX_CFG=2.5
 SOULX_TIMEOUT_S=120
-SOULX_FALLBACK_TO_KOKORO=false
 ```
+
+SoulX-Singer is the only renderer, so there is no engine selector or fallback
+flag in `backend/.env`.
 
 ## Start order
 
@@ -261,5 +269,7 @@ SOULX_FALLBACK_TO_KOKORO=false
 2. Start backend (`uvicorn app.main:app --port 8000` from `backend/`).
 3. Call `POST /api/v1/phrases` from client.
 
-If PC sleeps / WSL shuts down, restart sidecar. Emergency revert: set
-`MIT_SYNTHESIS_ENGINE=kokoro` and restart backend.
+If PC sleeps / WSL shuts down / the sidecar stops, restart the sidecar and wait
+for `/health` to report `model_loaded:true`. While the sidecar is down or its
+model is still loading, `POST /api/v1/phrases` returns `503 SYNTHESIS_UNAVAILABLE`
+(no automatic fallback).

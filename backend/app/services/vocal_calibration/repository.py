@@ -52,7 +52,6 @@ def calibration_from_row(row: Mapping[str, Any]) -> VocalCalibration:
         recording_duration_ms=_optional_float(row.get("recording_duration_ms")),
         recording_path=_optional_str(row.get("recording_path")),
         extractor_version=_optional_str(row.get("extractor_version")),
-        kokoro_voice=_optional_str(row.get("kokoro_voice")),
         created_at=str(row.get("created_at") or datetime.now(UTC).isoformat()),
     )
 

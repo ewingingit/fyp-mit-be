@@ -103,9 +103,7 @@ def main(argv: list[str] | None = None) -> int:
 
     renderer = FakeSoulXRenderer() if args.fake else get_intoned_renderer()
     service = IntonedSynthesisService(
-        tts=object(),  # unused: the soulx engine never touches base TTS/Kokoro
         stress_service=SyllableStressService(),
-        engine="soulx",
         renderer=renderer,
     )
 

@@ -2,7 +2,7 @@
 
 These tests exercise ``soulx_singer/score.py`` (``build_soulx_metadata``,
 ``midi_from_hz``) and ``soulx_singer/phonemes.py`` (``build_syllable_phonemes``,
-``PhonemeError``) with no GPU, no network, and no ``kokoro``/``torch`` import.
+``PhonemeError``) with no GPU, no network, and no ``torch`` import.
 The only external data dependency is the ``cmudict`` lexicon, which is already
 used by the existing syllable/stress tests.
 """

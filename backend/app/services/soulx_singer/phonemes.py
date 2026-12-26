@@ -225,20 +225,22 @@ def _split_onset_cluster(tokens: list[str]) -> tuple[list[str], list[str]]:
 # Plan alignment
 # --------------------------------------------------------------------------- #
 def group_plan_syllables(plan: SyllablePlan) -> list[tuple[str, list["SyllableSegment"]]]:
-    """Group ``plan.syllables`` by their ``segment.word``, in order.
+    """Group ``plan.syllables`` by word occurrence, in order.
 
-    One entry per word: ``(word, [segments...])``.  This relies on the plan
-    carrying per-syllable word membership (the real ``SyllableStressService``
-    always sets it).
+    One entry per word: ``(word, [segments...])``.  Occurrence is keyed by the
+    segment's ``word_index`` (set by ``SyllableStressService.plan``) so that
+    repeated identical words stay in separate groups; segments built without an
+    explicit index fall back to a shared ``word_index`` of ``0``.
     """
-    groups: list[tuple[str, list["SyllableSegment"]]] = []
+    groups: list[tuple[str, int, list["SyllableSegment"]]] = []
     for segment in plan.syllables:
         word = (segment.word or "").strip()
-        if groups and groups[-1][0] == word:
-            groups[-1][1].append(segment)
+        word_index = int(getattr(segment, "word_index", 0))
+        if groups and groups[-1][0] == word and groups[-1][1] == word_index:
+            groups[-1][2].append(segment)
         else:
-            groups.append((word, [segment]))
-    return groups
+            groups.append((word, word_index, [segment]))
+    return [(word, segments) for word, _index, segments in groups]
 
 
 def syllable_phoneme_units(

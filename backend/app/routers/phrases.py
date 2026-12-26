@@ -55,7 +55,6 @@ from ..services.intoned_synthesis.intoned_synthesis import (
     upload_intoned_audio,
 )
 from ..services.soulx_singer.renderer import get_intoned_renderer, select_soulx_prompt
-from ..services.tts_base.tts_base import TtsUnavailableError, get_base_tts
 from ..services.vocal_calibration.comfortable_pitch import PitchTargets
 from ..services.vocal_calibration.repository import CalibrationRepositoryUnavailable
 from ..supabase_client import get_supabase_client
@@ -75,16 +74,6 @@ _PHRASE_SELECT_COLUMNS = (
     "reference_audio_path,created_at,calibration_id,target_low_hz,target_high_hz,"
     "synthesis_engine,soulx_prompt_id"
 )
-
-
-def _resolve_synthesis_engine() -> str:
-    """Return the configured synthesis engine (default ``kokoro``)."""
-
-    raw = os.environ.get("MIT_SYNTHESIS_ENGINE")
-    if not raw or not raw.strip():
-        return "kokoro"
-    engine = raw.strip().lower()
-    return engine if engine == "soulx" else "kokoro"
 
 
 def _resolve_soulx_prompt_id(pitch_targets: PitchTargets | None) -> str | None:
@@ -433,8 +422,8 @@ async def create_phrase_endpoint(body: PhraseCreate) -> Phrase:
     if not math.isfinite(bpm) or bpm <= 0:
         raise _invalid_phrase("bpm must be a positive finite number.")
 
-    engine = _resolve_synthesis_engine()
-    soulx_prompt_id = _resolve_soulx_prompt_id(pitch_targets) if engine == "soulx" else None
+    engine = "soulx"
+    soulx_prompt_id = _resolve_soulx_prompt_id(pitch_targets)
 
     # Reuse an identical calibrated render when one already exists:
     # keyed on (text, bpm, low_hz, high_hz, calibration_id, prompt, engine).
@@ -461,31 +450,22 @@ async def create_phrase_endpoint(body: PhraseCreate) -> Phrase:
             )
         )
     )
-    if engine == "soulx":
-        # A SoulX cache hit must also come from the same clinician prompt; an
-        # unresolved current prompt id degrades safely to a cache miss.
-        reuse_ok = (
-            reuse_ok
-            and soulx_prompt_id is not None
-            and existing is not None
-            and existing.soulx_prompt_id == soulx_prompt_id
-        )
+    # A SoulX cache hit must also come from the same clinician prompt; an
+    # unresolved current prompt id degrades safely to a cache miss.
+    reuse_ok = (
+        reuse_ok
+        and soulx_prompt_id is not None
+        and existing is not None
+        and existing.soulx_prompt_id == soulx_prompt_id
+    )
     if reuse_ok:
         return existing
 
     try:
-        if engine == "soulx":
-            synthesis_service = IntonedSynthesisService(
-                tts=get_base_tts(),
-                stress_service=SyllableStressService(),
-                engine="soulx",
-                renderer=get_intoned_renderer(),
-            )
-        else:
-            synthesis_service = IntonedSynthesisService(
-                tts=get_base_tts(),
-                stress_service=SyllableStressService(),
-            )
+        synthesis_service = IntonedSynthesisService(
+            stress_service=SyllableStressService(),
+            renderer=get_intoned_renderer(),
+        )
 
         def _run_synthesis() -> Any:
             try:
@@ -508,14 +488,7 @@ async def create_phrase_endpoint(body: PhraseCreate) -> Phrase:
                 )
 
         audio = await run_in_threadpool(_run_synthesis)
-        if engine == "soulx":
-            soulx_prompt_id = getattr(audio, "soulx_prompt_id", None)
-    except TtsUnavailableError as exc:
-        raise _error(
-            _SYNTHESIS_DEPENDENCY_STATUS,
-            "SYNTHESIS_UNAVAILABLE",
-            "Local TTS or a required synthesis dependency is not configured.",
-        ) from exc
+        soulx_prompt_id = getattr(audio, "soulx_prompt_id", None)
     except SynthesisDependencyError as exc:
         raise _error(
             _SYNTHESIS_DEPENDENCY_STATUS,

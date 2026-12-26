@@ -17,13 +17,13 @@ POST /api/v1/phrases { text, question_prompt?, calibration_id? }
   if calibration_id: load calibration → PitchTargets(low_hz, high_hz)
   else: defaults F_LOW_HZ / F_HIGH_HZ (backward compatible)
   per-syllable target = low_hz or high_hz by stress
-  Praat retarget + verification using calibrated targets
+  SoulX-Singer metadata path (note_pitch + 50 fps f0 contour) + shared verification
   phrase row stores calibration_id, low/high targets, calibrated reference_f0_hz
         │
         ▼
 POST /api/v1/sessions, attempts, scoring: unchanged flow
   (reference audio + reference_f0_hz already carry the calibrated pitch)
-Key insight from exploration: render_retargeted_syllable() and the Praat manipulation already accept arbitrary positive targets. The real blockers are f0_for_stress(), the verifier’s exact (F_LOW_HZ, F_HIGH_HZ) membership check, and metadata/API plumbing.
+Key implementation note: calibrated targets flow through f0_for_stress() into the SoulX metadata builder (backend/app/services/soulx_singer/score.py) and the shared verifier (verify_rendered_phrase()). SoulX-Singer is the only renderer; there is no Praat synthesis retargeting step. The real plumbing is f0_for_stress(), the verifier’s target-membership/range check, and metadata/API fields.
 2. Database migration
 New file: backend/app/db/supabase/migrations/20261219000000_vocal_calibration.sql
 (could alternatively be folded into the unapplied 20261208000000_mit_prototype.sql, but a forward migration is cleaner.)
@@ -53,7 +53,7 @@ backend/app/core/constants.py — keep F_LOW_HZ, F_HIGH_HZ, BPM, T_BEAT_MS untou
 - CALIBRATION_STORAGE_BUCKET = "calibrations"
 - CALIBRATION_OBJECT_PATH_TEMPLATE = "{calibration_id}/vowel.wav"
 - CALIBRATION_F0_MIN_HZ = 65.0, CALIBRATION_F0_MAX_HZ = 330.0
-- PITCH_CEILING_HZ / PITCH_FMAX_HZ: widen the analysis ceiling from `400.0 Hz` to `500.0 Hz` (in `backend/app/services/f0_calibration/pitch.py`, `backend/app/services/intoned_synthesis/intoned_synthesis.py`, and `comfortable_pitch.py`). At `330 * 2^(3/12) ≈ 392.4 Hz`, the old 400 Hz cap left only 7.6 Hz (0.33 st) of headroom, risking dropped voiced frames on vibrato or Praat overshoot.
+- PITCH_CEILING_HZ / PITCH_FMAX_HZ: widen the analysis ceiling from `400.0 Hz` to `500.0 Hz` (in `backend/app/services/f0_calibration/pitch.py`, the shared verifier in `backend/app/services/intoned_synthesis/intoned_synthesis.py`, `backend/app/services/soulx_singer/score.py`, and `comfortable_pitch.py`). At `330 * 2^(3/12) ≈ 392.4 Hz`, the old 400 Hz cap left only 7.6 Hz (0.33 st) of headroom, risking dropped voiced frames on vibrato or pitch-analysis overshoot.
 - Follow existing `constants.py` bucket conventions (e.g., `*_BUCKET` alias and `calibration_object_path()` helper matching `reference_object_path()`).
 4. Comfortable-pitch DSP service
 New package backend/app/services/vocal_calibration/ (keeps it distinct from services/f0_calibration/, which is attempt scoring):
@@ -103,23 +103,25 @@ GET /api/v1/calibrations/{calibration_id}
 Optional parity endpoint
 - GET /api/v1/calibrations/{calibration_id}/recording streaming the stored WAV (like reference-audio). Can be deferred to v1.1.
 
-6. Synthesis changes (calibrated targets)
+6. Synthesis changes (calibrated targets, SoulX-only)
 backend/app/services/create_sentence/syllable_stress.py
 - Change to f0_for_stress(stress, *, low_hz=F_LOW_HZ, high_hz=F_HIGH_HZ); existing calls/tests keep working.
+backend/app/services/soulx_singer/score.py (+ phonemes.py)
+- build_soulx_metadata(plan, pitch_targets, bpm, ...) receives the calibrated PitchTargets.
+- Per-syllable target = low_hz or high_hz by stress; emit nearest-MIDI note_pitch and the 50 fps f0 contour (40–80 ms S-curve glide, 70–80% flat steady-state core) directly at the calibrated targets.
 backend/app/services/intoned_synthesis/intoned_synthesis.py
 - IntonedSynthesisService.synthesize(self, text, phrase_id, *, pitch_targets: PitchTargets | None = None, calibration_id: str | None = None).
 - Defaults to PitchTargets(F_LOW_HZ, F_HIGH_HZ) when None — existing behavior/tests preserved.
-- Build f0_values with f0_for_stress(segment.stress, low_hz=targets.low_hz, high_hz=targets.high_hz) instead of the unparameterized call.
+- Build the plan's f0_values with f0_for_stress(segment.stress, low_hz=targets.low_hz, high_hz=targets.high_hz), pass targets to the SoulX metadata builder, render through IntonedRenderer/sidecar, then resample 24 kHz → 16 kHz, fit_exact_beats, normalize_loudness, and verify. There is no render_retargeted_syllable/Praat synthesis step.
 - IntonedPhraseAudio: add target_low_hz, target_high_hz, calibration_id; propagate in to_phrase(...).
-- render_retargeted_syllable: update docstring (any positive target within analysis range); logic already works.
-- verify_rendered_phrase:
+- verify_rendered_phrase (shared verifier):
 - Replace if target not in (F_LOW_HZ, F_HIGH_HZ) with validation that each target is finite, positive, within [PITCH_FLOOR_HZ, PITCH_CEILING_HZ], and (when targets supplied) in {low_hz, high_hz}.
-- Recommended: switch verification tolerance from fixed 5 Hz to a cents-based tolerance (e.g. ±50 cents), since 5 Hz is loose at low pitches (+128/−139 cents at 65 Hz) and tight at high pitches (±22 cents at 392 Hz); keep the parameter name/compat path if needed. Also note the pass criterion currently accepts a single voiced frame near target (`if not near_target:`) — tighten only if you want stricter verification. Update the docstring and the **two** tests in `backend/tests/test_intoned_synthesis.py` that hardcode `5.0` Hz (no test references `_F0_TOLERANCE_HZ`).
+- Verification tolerance is cents-based (±50 cents per-frame, ±35 cents steady-state median, ≥70% core frames, ≥20% voiced coverage), since fixed 5 Hz is loose at low pitches (+128/−139 cents at 65 Hz) and tight at high pitches (±22 cents at 392 Hz). `praat-parselmouth` is used only for F0 verification/analysis here, never synthesis.
 - Docstring: replace “2-note / no vocal calibration” text with “defaults to F_LOW/F_HIGH; optional calibrated targets per phrase”.
 - Keep BPM, beat grid, exact N-beat duration, 16 kHz PCM contract unchanged.
 backend/app/scripts/
-- preview_kokoro_intoned.py: add optional --comfortable-f0-hz to preview calibrated notes (nice-to-have).
-- seed_premade_phrases.py: keep defaults; make `_find_existing_phrase_id` only match rows with `calibration_id IS NULL AND target_low_hz IS NULL` so neither a user-calibrated phrase nor one whose calibration was deleted (`ON DELETE SET NULL`) causes default seeds to be skipped.
+- preview_soulx_intoned.py: supports --comfortable-f0-hz to preview calibrated targets (and --calibration-matrix for 100/130.8/170/240 Hz).
+- seed_premade_phrases.py: keep defaults; make `_find_existing_phrase_id` only match rows with `calibration_id IS NULL AND target_low_hz IS NULL` so neither a user-calibrated phrase nor one whose calibration was deleted (`ON DELETE SET NULL`) causes default seeds to be skipped. Seeding requires the SoulX-Singer sidecar (503 SYNTHESIS_UNAVAILABLE when down).
 7. Phrase API and models
 backend/app/models/dto.py
 - PhraseCreate: add calibration_id: str | None = None.
@@ -152,7 +154,7 @@ New:
 - 422 cases with codes (empty, oversize, too short/long, silence, unstable).
 - Storage/DB failure cleanup; temp dir cleanup.
 - Extend backend/tests/test_intoned_synthesis.py
-- synthesize(..., pitch_targets=PitchTargets(98.0, 116.54)) → reference_f0_hz follows stress with calibrated values, onsets/beat duration unchanged, Praat-measured F0 within tolerance; default call unchanged.
+- synthesize(..., pitch_targets=PitchTargets(98.0, 116.54)) with `FakeSoulXRenderer` → reference_f0_hz follows stress with calibrated values, SoulX metadata carries calibrated note_pitch/f0 targets, onsets/beat duration unchanged, verifier-measured F0 within tolerance; default call unchanged.
 - Verifier accepts calibrated targets and rejects invalid/out-of-range ones.
 - Extend backend/tests/test_phrases_api.py
 - With calibration_id: calibrated reference_f0_hz, new fields returned/persisted; unknown id → 404 CALIBRATION_NOT_FOUND; without id → existing 130.8/155.6 assertions unchanged.
@@ -173,11 +175,11 @@ Existing tests should mostly remain green because the default path is preserved;
 3. Calibration repository + router + API tests.
 4. Synthesis PitchTargets plumbing + verifier update + synthesis tests.
 5. phrases.py + PhraseCreate calibration wiring + API tests.
-6. Scoring invariance tests + seed/preview script touches.
+6. Scoring invariance tests + seed/preview_soulx script touches.
 7. README/docstrings; run full pytest.
 Risks / notes to keep in mind
 - Creaky “ughhhh” recordings can show subharmonics/low irregular F0; the stability and voiced checks will reject many of these with a clear message, while “aahh” is more reliable. The vowel label is stored but does not alter DSP.
-- Voice range: 65–330 Hz comfortable F0 cap with the widened 60–500 Hz Praat/pyin ceiling gives ~4.2 st headroom above the max +3 st high note (392.4 Hz) for vibrato and Praat overshoot. Keep `PITCH_FMAX_HZ` (`pitch.py`), `PITCH_CEILING_HZ` (`intoned_synthesis.py`), and `comfortable_pitch.py`'s `fmax` synced at `500.0 Hz`.
-- Retarget quality: Praat retargets from the Kokoro voice’s native pitch to the user’s targets; large shifts may sound less natural, but no synthesis-path changes are needed for correctness.
+- Voice range: 65–330 Hz comfortable F0 cap with the widened 60–500 Hz analysis/verification and pyin ceiling gives ~4.2 st headroom above the max +3 st high note (392.4 Hz) for vibrato and pitch-analysis overshoot. Keep `PITCH_FMAX_HZ` (`pitch.py`), `PITCH_CEILING_HZ` (shared verifier in `intoned_synthesis.py` / SoulX score range), and `comfortable_pitch.py`'s `fmax` synced at `500.0 Hz`.
+- Rendering: SoulX-Singer melody mode tracks the calibrated `f0` targets directly from the metadata path; there is no Praat retargeting from a base TTS voice. Targets far outside the selected clinician prompt’s natural range may sound less natural; pitch-tiered prompts mitigate this. The former Kokoro+Praat synthesis path has been removed.
 - Recalibration: old phrases/sessions keep their original calibration; new phrases use the new calibration_id (as agreed).
-No files were changed. If this looks right, switch to an implementation agent and I can start with step 1.
+- Verification only: `praat-parselmouth` is used for F0 verification/analysis in the shared verifier, never for synthesis.

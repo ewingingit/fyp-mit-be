@@ -5,7 +5,7 @@ Exercises ``soulx_singer/renderer.py`` (``FakeSoulXRenderer``,
 ``get_intoned_renderer`` and the error types) plus the SoulX post-processing
 helpers in ``intoned_synthesis.py`` (``fit_exact_beats``, ``normalize_loudness``).
 
-No GPU, no network, no ``kokoro``/``torch`` import: the HTTP client is exercised
+No GPU, no network, no ``torch`` import: the HTTP client is exercised
 against a stubbed ``urllib.request.urlopen``.
 """
 
@@ -58,9 +58,7 @@ DEFAULT_TARGETS = PitchTargets(low_hz=F_LOW_HZ, high_hz=F_HIGH_HZ)
 
 def _service(renderer):
     return IntonedSynthesisService(
-        tts=object(),  # unused by the soulx branch
         stress_service=SyllableStressService(backend=HeuristicSyllabificationBackend()),
-        engine="soulx",
         renderer=renderer,
     )
 

@@ -104,7 +104,6 @@ class VocalCalibration(BaseModel):
     recording_duration_ms: float | None = None
     recording_path: str | None = None
     extractor_version: str | None = None
-    kokoro_voice: str | None = None
     created_at: str
 
 

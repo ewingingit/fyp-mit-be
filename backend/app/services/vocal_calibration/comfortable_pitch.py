@@ -97,7 +97,6 @@ class ComfortablePitchResult:
     stability_semitones: float
     voiced_frame_count: int
     extractor_version: str = EXTRACTOR_VERSION
-    kokoro_voice: str | None = None
 
     @property
     def targets(self) -> PitchTargets:
@@ -189,13 +188,6 @@ def estimate_comfortable_pitch(
 
     voiced_ratio = float(voiced_frame_count) / float(active_frame_count) if active_frame_count else 0.0
     targets = pitch_targets_from_f0(median)
-    kokoro_voice: str | None = None
-    try:
-        from ..tts_base.tts_base import select_kokoro_voice
-
-        kokoro_voice = select_kokoro_voice(targets.low_hz, targets.high_hz)
-    except Exception:  # noqa: BLE001 - voice selection must not sink calibration
-        kokoro_voice = None
     return ComfortablePitchResult(
         f0_hz=float(median),
         low_hz=targets.low_hz,
@@ -205,7 +197,6 @@ def estimate_comfortable_pitch(
         stability_semitones=stability,
         voiced_frame_count=voiced_frame_count,
         extractor_version=EXTRACTOR_VERSION,
-        kokoro_voice=kokoro_voice,
     )
 
 

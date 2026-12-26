@@ -216,11 +216,10 @@ async def create_calibration(
 
     calibration_id = str(uuid4())
     logger.info(
-        "calibration f0_hz=%.1f low_hz=%.1f high_hz=%.1f kokoro_voice=%s",
+        "calibration f0_hz=%.1f low_hz=%.1f high_hz=%.1f",
         result.f0_hz,
         result.low_hz,
         result.high_hz,
-        result.kokoro_voice,
     )
     object_path = calibration_object_path(calibration_id)
     wav_bytes = normalized_path.read_bytes()
