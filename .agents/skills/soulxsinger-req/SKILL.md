@@ -88,7 +88,7 @@ SoulX-Singer is the only renderer: there are no engine-selector or fallback env 
 ## 5. Clinician Prompt Asset Guidelines
 Store prompts in `soulx_service/prompts/<prompt_id>/{prompt.wav, prompt.json}` (24 kHz mono WAV).
 - **Recording:** 5–10 s dry close-mic clip, **zero vibrato** (straight-tone warm sing-speaking), steady slow legato, clear consonants.
-- **Pitch Tiers:** Prepare 2–3 prompts covering patient calibrations: `clinician_low` (~110 Hz), `clinician_mid` (~170 Hz), `clinician_high` (~240 Hz). When `SOULX_PROMPT_ID=auto`, pick the prompt whose median F0 is closest to `(low_hz + high_hz) / 2`.
+- **Pitch Tiers:** Prepare 2–3 prompts covering patient calibrations: `clinician_low` (~90.8 Hz), `clinician_mid` (~130.2 Hz), `clinician_high` (~221.2 Hz). When `SOULX_PROMPT_ID=auto`, pick the prompt whose median F0 is closest to `(low_hz + high_hz) / 2`.
 
 ---
 

@@ -196,15 +196,15 @@ def test_normalize_loudness_scales_to_reference_and_never_amplifies_silence() ->
 
 
 def test_select_soulx_prompt_pitch_tiered_and_explicit() -> None:
-    # Midpoint 110.0 -> clinician_low.
+    # Midpoint ~98 Hz -> clinician_low (tier mean 90.8 Hz).
     low = PitchTargets(low_hz=98.0, high_hz=98.0 * 2 ** (3 / 12))
     assert select_soulx_prompt(low) == "clinician_low"
 
-    # Midpoint ~170 -> clinician_mid.
+    # Midpoint ~175 Hz -> clinician_mid (tier mean 130.2 Hz, closer than 221.2).
     mid = PitchTargets(low_hz=160.0, high_hz=160.0 * 2 ** (3 / 12))
     assert select_soulx_prompt(mid) == "clinician_mid"
 
-    # Midpoint ~240 -> clinician_high.
+    # Midpoint ~254 Hz -> clinician_high (tier mean 221.2 Hz).
     high = PitchTargets(low_hz=230.0, high_hz=230.0 * 2 ** (3 / 12))
     assert select_soulx_prompt(high) == "clinician_high"
 

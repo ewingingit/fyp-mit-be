@@ -73,5 +73,5 @@ POST /api/v1/phrases (text, question_prompt?, bpm, calibration_id?)
    - Omit `<SP>` between syllables of the same word (`fill_ratio=1.0`) to prevent mid-word glottal stops.
    - Use 40–80 ms S-curve F0 glides between voiced syllables while keeping the middle 70–80% strictly flat so `verify_rendered_phrase()` passes reliably.
    - Support an optional 60–90 ms onset-consonant pre-unit split to prevent plosive/fricative smearing on slow ($\sim 1\text{ s}$) syllables.
-5. **Match Prompt Timbre to Patient Pitch Range:** Maintain 2–3 dry, zero-vibrato clinician prompts (`clinician_low` ~110 Hz, `clinician_mid` ~170 Hz, `clinician_high` ~240 Hz) and auto-select the closest prompt to the patient's calibrated midpoint.
+5. **Match Prompt Timbre to Patient Pitch Range:** Maintain 2–3 dry, zero-vibrato clinician prompts (`clinician_low` ~90.8 Hz, `clinician_mid` ~130.2 Hz, `clinician_high` ~221.2 Hz) and auto-select the closest prompt to the patient's calibrated midpoint.
 6. **Single Clinical Gate & Honest Failure:** Every SoulX render must pass the shared verifier ($\pm 35\text{¢}$ / $\ge 70\%$ frames across 65–330 Hz $\times$ 45/55/75 BPM) before storage. When the sidecar is down, do not fabricate audio or fall back — return `503 SYNTHESIS_UNAVAILABLE`.

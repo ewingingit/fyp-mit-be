@@ -52,11 +52,12 @@ _SILENCE_ABS_FLOOR: float = 1e-4
 """Absolute floor below which audio is treated as silence."""
 
 PROMPT_F0_TIERS: dict[str, float] = {
-    "clinician_low": 110.0,
-    "clinician_mid": 170.0,
-    "clinician_high": 240.0,
+    "clinician_low": 90.8,
+    "clinician_mid": 130.2,
+    "clinician_high": 221.2,
 }
-"""Pitch-tiered clinician prompts: median F0 per tier (Hz)."""
+"""Pitch-tiered clinician prompts: mean voiced-frame F0 per tier (Hz), measured
+from each prompt's ``prompt.json`` ``f0`` contour."""
 
 _DEFAULT_ENDPOINT: str = "http://127.0.0.1:8010"
 _DEFAULT_TIMEOUT_S: float = 120.0

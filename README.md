@@ -280,7 +280,7 @@ The "sentence generated" is the intoned reference WAV produced for each phrase (
 - `score.py::build_soulx_metadata(plan, pitch_targets, bpm, ...)` — pure builder for the one-segment SoulX metadata JSON (boundary-aware legato durations, nearest-MIDI `note_pitch`, `note_type`, and 50 fps `f0` contour with 40–80 ms S-curve glides).
 - `phonemes.py` — CMU/g2p ARPAbet → per-syllable `en_` hyphen-joined phoneme units with stress digits and strict syllable-count validation.
 - `SOULX_ENDPOINT` env var (default `http://127.0.0.1:8010`) — sidecar base URL; `get_intoned_renderer()` reads it plus `SOULX_TIMEOUT_S` (default `120`).
-- `SOULX_PROMPT_ID` env var (`auto` or explicit prompt ID) — `auto` picks the pitch-tiered clinician prompt closest to the patient's calibrated midpoint (`clinician_low` ~110 Hz, `clinician_mid` ~170 Hz, `clinician_high` ~240 Hz).
+- `SOULX_PROMPT_ID` env var (`auto` or explicit prompt ID) — `auto` picks the pitch-tiered clinician prompt closest to the patient's calibrated midpoint (`clinician_low` ~90.8 Hz, `clinician_mid` ~130.2 Hz, `clinician_high` ~221.2 Hz).
 - `SOULX_CONTROL` env var — `melody` (default, per-frame `f0` contour) or `score` (A/B only).
 - `SOULX_CFG` env var — classifier-free guidance scale (default `2.5`).
 - Sidecar service: `soulx_service/app.py` (see [soulx_service/README.md](soulx_service/README.md)) loads the model once at startup (FP16 on CUDA), serializes inference with a single-flight lock, and returns 24 kHz mono WAV. It runs in its own Python 3.10 GPU environment (`SOULX_HOME`, `SOULX_MODEL_PATH`, `SOULX_PROMPTS_DIR`, `SOULX_DEVICE`, `SOULX_FP16` live there). If the sidecar is down, unreachable, busy, or not loaded, `POST /api/v1/phrases` returns **503 `SYNTHESIS_UNAVAILABLE`** (there is no fallback renderer).
@@ -302,7 +302,7 @@ The "sentence generated" is the intoned reference WAV produced for each phrase (
 - Score builder: boundary-aware legato durations (`fill_ratio=1.0` mid-word with no `<SP>`, `0.92–0.95` at word/phrase boundaries plus `<SP>`), nearest-MIDI `note_pitch`, and a 50 fps `f0` contour with 40–80 ms S-curve glides while the middle 70–80% of each syllable stays flat at the target.
 - `verify_rendered_phrase(..., bpm=BPM)` — enforces beat-grid onsets at the given tempo, exact N-beat duration, and pitch accuracy on the rendered output: steady-state core median within ±35¢, ≥70% of core frames within ±50¢, and ≥20% voiced coverage per slot. F0 measurement uses `praat-parselmouth` for verification/analysis only.
 - Verification constants in `intoned_synthesis.py`: `PITCH_FLOOR_HZ=60.0`, `PITCH_CEILING_HZ=500.0`, `MIN_SYLLABLE_ACTIVE_SECONDS=0.03`, `PRAAT_MIN_ANALYSIS_SECONDS=0.12`, `_F0_TOLERANCE_CENTS=50.0`, `_F0_MEDIAN_TOLERANCE_CENTS=35.0`, `_MIN_CORE_F0_COVERAGE=0.70`, `_MIN_VOICED_COVERAGE=0.20`, `_RMS_REFERENCE=0.18`.
-- Score/layout constants: `LEGATO_FILL_RATIO=0.92` in `core/constants.py`; `SOULX_SAMPLE_RATE_HZ=24000`, `SOULX_HOP_SIZE=480`, `FRAMES_PER_SECOND=50` in `services/soulx_singer/score.py`; `SOULX_PROMPT_ID` tiers `clinician_low=110.0`, `clinician_mid=170.0`, `clinician_high=240.0` in `services/soulx_singer/renderer.py`.
+- Score/layout constants: `LEGATO_FILL_RATIO=0.92` in `core/constants.py`; `SOULX_SAMPLE_RATE_HZ=24000`, `SOULX_HOP_SIZE=480`, `FRAMES_PER_SECOND=50` in `services/soulx_singer/score.py`; `SOULX_PROMPT_ID` tiers `clinician_low=90.8`, `clinician_mid=130.2`, `clinician_high=221.2` in `services/soulx_singer/renderer.py`.
 
 ### 6. Vocal calibration (optional per-phrase melody targets)
 
@@ -313,7 +313,7 @@ By default, every phrase is rendered with the fixed two-note melody `F_LOW_HZ=13
 - When `calibration_id` is omitted, `F_LOW_HZ`/`F_HIGH_HZ` remain the defaults (backward compatible).
 - Related constants in `backend/app/core/constants.py`: `MELODY_INTERVAL_SEMITONES=3.0`, `CALIBRATION_F0_MIN_HZ=65.0`, `CALIBRATION_F0_MAX_HZ=330.0`, `CALIBRATION_STORAGE_BUCKET="calibrations"`, `CALIBRATION_OBJECT_PATH_TEMPLATE="{calibration_id}/vowel.wav"`.
 - The comfortable-pitch DSP lives in `backend/app/services/vocal_calibration/comfortable_pitch.py` (pyin median + stability/voiced checks; `MIN_VOICED_FRAMES=30` ≈300 ms, plus rejection of bimodal tracks with a strong +12 st octave cluster); the calibration repository and API are `backend/app/services/vocal_calibration/repository.py` and `backend/app/routers/calibrations.py`.
-- The SoulX clinician prompt tier for a phrase is auto-selected from the phrase's targets (`select_soulx_prompt`: closest of `clinician_low` ~110 Hz / `clinician_mid` ~170 Hz / `clinician_high` ~240 Hz to the calibrated midpoint unless `SOULX_PROMPT_ID` pins one) and stored as `soulx_prompt_id` on the phrase row.
+- The SoulX clinician prompt tier for a phrase is auto-selected from the phrase's targets (`select_soulx_prompt`: closest of `clinician_low` ~90.8 Hz / `clinician_mid` ~130.2 Hz / `clinician_high` ~221.2 Hz to the calibrated midpoint unless `SOULX_PROMPT_ID` pins one) and stored as `soulx_prompt_id` on the phrase row.
 
 No new environment variables are required for calibration; it reuses `MIT_TEMP_DIR` and the existing Supabase storage/DB credentials.
 

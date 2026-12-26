@@ -107,7 +107,7 @@ verify_rendered_phrase(samples, ...)                                  # shared g
 | Variable | Default | Meaning |
 | :--- | :--- | :--- |
 | `SOULX_ENDPOINT` | `http://127.0.0.1:8010` | GPU sidecar base URL (§6). Loopback only — see §10. |
-| `SOULX_PROMPT_ID` | `auto` | `auto` selects the pitch-tiered clinician prompt closest to the patient's midpoint (`clinician_low` ~110 Hz, `clinician_mid` ~170 Hz, `clinician_high` ~240 Hz), or specify an explicit prompt ID (§6.2). |
+| `SOULX_PROMPT_ID` | `auto` | `auto` selects the pitch-tiered clinician prompt closest to the patient's midpoint (`clinician_low` ~90.8 Hz, `clinician_mid` ~130.2 Hz, `clinician_high` ~221.2 Hz), or specify an explicit prompt ID (§6.2). |
 | `SOULX_CONTROL` | `melody` | `melody` (primary, §3.2) or `score` (A/B). |
 | `SOULX_CFG` | `2.5` | Classifier-free guidance scale (upstream default `3.0`; test `1.5–2.5` for warmer sing-speaking). |
 | `SOULX_TIMEOUT_S` | `120` | Per-request HTTP timeout (includes sidecar queue wait). |
@@ -206,7 +206,7 @@ Errors: unknown `prompt_id` → 404; busy/model-not-ready → 503 with `Retry-Af
   - **Dry, close-mic acoustics** (no room reverb or background noise).
   - Known script, e.g., two slow renditions of *"I want water / I want some water / I want to sleep"*.
 - **Metadata builder:** build `prompt.json` with `soulx_service/tools/build_prompt_metadata.py`: phonemes from §5.2 over the known script, word/syllable durations from energy/VAD segmentation of the wav, frame F0 via `librosa.pyin` (same approach as `comfortable_pitch.py`, hop 480 @ 24 kHz), `note_pitch` = nearest MIDI per unit, `note_type=2`.
-- **Pitch-tiered prompts (Phase 0/1):** prepare 2–3 prompts covering the full patient calibration range (e.g., `clinician_low` ~110 Hz male, `clinician_mid` ~170 Hz, `clinician_high` ~240 Hz female). When `SOULX_PROMPT_ID=auto`, the backend automatically selects whichever prompt's median F0 is closest to the patient's calibrated midpoint `(low_hz + high_hz) / 2`.
+- **Pitch-tiered prompts (Phase 0/1):** prepare 2–3 prompts covering the full patient calibration range (e.g., `clinician_low` ~90.8 Hz male, `clinician_mid` ~130.2 Hz, `clinician_high` ~221.2 Hz female). When `SOULX_PROMPT_ID=auto`, the backend automatically selects whichever prompt's median F0 is closest to the patient's calibrated midpoint `(low_hz + high_hz) / 2`.
 
 ## 7. Testing
 
