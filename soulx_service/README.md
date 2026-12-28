@@ -58,12 +58,32 @@ export SOULX_FP16=1               # default
 export SOULX_CONTROL=melody       # default reported by /health
 uvicorn app:app --host 127.0.0.1 --port 8010
 ```
+## If soulxsinger already set up
+```bash
+conda activate soulxsinger
+which python && python -V          # must show .../envs/soulxsinger/bin/python + Python 3.10.x
+
+cd "/mnt/c/Users/User/Coding Projects/MITApp-be/soulx_service" #if using in linux but accessing windows mount
+cd soulx_service #if directly using within linux environment
+
+export SOULX_HOME=~/SoulX-Singer
+export SOULX_MODEL_PATH=~/SoulX-Singer/pretrained_models/SoulX-Singer/model.pt
+export SOULX_PROMPTS_DIR="$PWD/prompts"
+export SOULX_DEVICE=cuda
+export SOULX_FP16=1
+export SOULX_CONTROL=melody
+
+python -m uvicorn app:app --host 127.0.0.1 --port 8010
+```
+
 
 Model loads once at startup in a background thread (~1-2 min, ~12 GB VRAM).
 `/health` is reachable during load. Bind **127.0.0.1 only** (no auth; do not
 port-forward or bind `0.0.0.0`).
 
 ## Sidecar API
+
+### http://127.0.0.1:8010
 
 ### `GET /health`
 
