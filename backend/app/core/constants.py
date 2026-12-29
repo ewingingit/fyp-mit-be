@@ -159,6 +159,14 @@ CALIBRATION_F0_MAX_HZ: Final[float] = 330.0
 DEFAULT_QUESTION_PROMPT: Final[str] = "What would you like to say?"
 """Non-null question_prompt used by backend when PhraseCreate omits it."""
 
+PHRASE_BPM_MIN: Final[float] = 25.0
+PHRASE_BPM_MAX: Final[float] = 200.0
+"""Accepted tempo bounds for persisted phrase creation (``POST /phrases``)."""
+
+PHRASE_PREVIEW_BPM_MIN: Final[float] = 25.0
+PHRASE_PREVIEW_BPM_MAX: Final[float] = 70.0
+"""Accepted tempo bounds for transient phrase previews (``POST /phrases/preview``)."""
+
 API_V1_PREFIX: Final[str] = "/api/v1"
 
 

@@ -12,6 +12,7 @@ Endpoints (prefix ``/api/v1``):
 * ``GET    /attempts/{attempt_id}``
 * ``POST   /attempts/{attempt_id}/override``
 * ``POST   /phrases``
+* ``POST   /phrases/preview``
 * ``GET    /phrases``
 * ``GET    /phrases/{phrase_id}/reference-audio``
 * ``POST   /calibrations``

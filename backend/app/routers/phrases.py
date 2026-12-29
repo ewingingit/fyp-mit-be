@@ -25,15 +25,20 @@ If the app uses repository-style ``backend.app`` imports, substitute
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
+import threading
+import time
+from collections import OrderedDict
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, FastAPI, HTTPException, status
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
 from ..core.constants import (
@@ -46,9 +51,10 @@ from ..core.constants import (
     REFERENCE_OBJECT_PATH_TEMPLATE,
 )
 from ..db.schemas import Phrase, Syllable, SyllableStress
-from ..models.dto import PhraseCreate
+from ..models.dto import PhraseCreate, PhrasePreviewCreate
 from ..services.create_sentence.syllable_stress import SyllableStressService
 from ..services.intoned_synthesis.intoned_synthesis import (
+    IntonedPhraseAudio,
     IntonedSynthesisService,
     SynthesisDependencyError,
     SynthesisError,
@@ -74,6 +80,115 @@ _PHRASE_SELECT_COLUMNS = (
     "reference_audio_path,created_at,calibration_id,target_low_hz,target_high_hz,"
     "synthesis_engine,soulx_prompt_id"
 )
+
+_SYNTHESIS_ENGINE: str = "soulx"
+_PREVIEW_CACHE_TTL_SECONDS: float = 600.0
+"""Idle TTL for the transient in-memory preview cache (10 minutes)."""
+_PREVIEW_CACHE_MAX_ENTRIES: int = 32
+_PREVIEW_CACHE_MAX_BYTES: int = 32 * 1024 * 1024
+"""Bounds so preview audio can never grow process memory without limit."""
+
+
+@dataclass
+class _PreviewCacheEntry:
+    wav_bytes: bytes
+    syllable_count: int
+    last_used_at: float
+
+
+class _PreviewCache:
+    """Bounded, TTL + LRU in-memory cache for transient preview WAV bytes.
+
+    No database or Storage rows exist.  Expired entries are pruned on every
+    read/write; the oldest entries are evicted when entry or byte limits are
+    exceeded.  Access updates ``last_used_at`` so the TTL is idle-based.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[str, _PreviewCacheEntry] = OrderedDict()
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+    def _prune_locked(self, now: float) -> None:
+        expired = [
+            key
+            for key, entry in self._entries.items()
+            if now - entry.last_used_at >= _PREVIEW_CACHE_TTL_SECONDS
+        ]
+        for key in expired:
+            del self._entries[key]
+
+    def get(self, key: str) -> _PreviewCacheEntry | None:
+        now = time.monotonic()
+        with self._lock:
+            self._prune_locked(now)
+            entry = self._entries.get(key)
+            if entry is None:
+                return None
+            entry.last_used_at = now
+            self._entries.move_to_end(key)
+            return entry
+
+    def put(self, key: str, wav_bytes: bytes, syllable_count: int) -> None:
+        size = len(wav_bytes)
+        if size <= 0 or size > _PREVIEW_CACHE_MAX_BYTES:
+            return
+        now = time.monotonic()
+        with self._lock:
+            self._prune_locked(now)
+            self._entries[key] = _PreviewCacheEntry(
+                wav_bytes=wav_bytes,
+                syllable_count=syllable_count,
+                last_used_at=now,
+            )
+            self._entries.move_to_end(key)
+            while self._entries and (
+                len(self._entries) > _PREVIEW_CACHE_MAX_ENTRIES
+                or sum(len(entry.wav_bytes) for entry in self._entries.values())
+                > _PREVIEW_CACHE_MAX_BYTES
+            ):
+                self._entries.popitem(last=False)
+
+    def __len__(self) -> int:
+        with self._lock:
+            self._prune_locked(time.monotonic())
+            return len(self._entries)
+
+
+_preview_cache = _PreviewCache()
+
+
+class _KeyedLocks:
+    """Per-key locks for single-flight preview synthesis; removed when idle."""
+
+    def __init__(self) -> None:
+        self._guard = threading.Lock()
+        self._locks: dict[str, tuple[threading.Lock, int]] = {}
+
+    def acquire(self, key: str) -> None:
+        with self._guard:
+            lock, count = self._locks.get(key, (None, 0))
+            if lock is None:
+                lock = threading.Lock()
+            self._locks[key] = (lock, count + 1)
+        lock.acquire()
+
+    def release(self, key: str) -> None:
+        with self._guard:
+            lock, count = self._locks[key]
+        lock.release()
+        with self._guard:
+            current_lock, current_count = self._locks[key]
+            if current_count <= 1:
+                del self._locks[key]
+            else:
+                self._locks[key] = (current_lock, current_count - 1)
+
+
+_preview_locks = _KeyedLocks()
 
 
 def _resolve_soulx_prompt_id(pitch_targets: PitchTargets | None) -> str | None:
@@ -123,7 +238,7 @@ def _resolve_question_prompt(value: str | None) -> str:
     return prompt if prompt else DEFAULT_QUESTION_PROMPT
 
 
-def _validate_phrase_text(raw_text: str) -> str:
+def _validate_phrase_text_details(raw_text: str) -> tuple[str, int]:
     if not isinstance(raw_text, str):
         raise _invalid_phrase("Phrase text must be a string.")
     text = _normalize_text(raw_text)
@@ -143,6 +258,11 @@ def _validate_phrase_text(raw_text: str) -> str:
         raise _invalid_phrase(
             f"Phrase has {syllable_count} syllables; prototype maximum is {_MAX_SYLLABLES}."
         )
+    return text, syllable_count
+
+
+def _validate_phrase_text(raw_text: str) -> str:
+    text, _ = _validate_phrase_text_details(raw_text)
     return text
 
 
@@ -180,6 +300,121 @@ def _resolve_calibration(calibration_id: str):
     if calibration is None:
         raise _error(404, "CALIBRATION_NOT_FOUND", _CALIBRATION_NOT_FOUND_MESSAGE)
     return calibration
+
+
+def _resolve_calibration_inputs(
+    raw_calibration_id: str | None,
+) -> tuple[str | None, PitchTargets | None]:
+    """Resolve optional calibration id exactly like phrase creation."""
+
+    if raw_calibration_id is None:
+        return None, None
+    calibration_id = raw_calibration_id.strip()
+    _validate_calibration_uuid(calibration_id)
+    calibration = _resolve_calibration(calibration_id)
+    pitch_targets = PitchTargets(low_hz=calibration.low_hz, high_hz=calibration.high_hz)
+    return calibration_id, pitch_targets
+
+
+# ---------------------------------------------------------------------------
+# Shared synthesis helper (create + transient preview)
+# ---------------------------------------------------------------------------
+
+
+async def _synthesize_phrase_audio(
+    text: str,
+    phrase_id: str,
+    *,
+    pitch_targets: PitchTargets | None,
+    calibration_id: str | None,
+    bpm: float,
+) -> IntonedPhraseAudio:
+    """Run intoned synthesis in a threadpool with create's error mapping.
+
+    Shared by persisted phrase creation and the non-persisting preview route
+    so syllable/stress planning, SoulX prompt selection, calibrated pitch
+    targets, and verifier failures have one code path.
+    """
+
+    try:
+        synthesis_service = IntonedSynthesisService(
+            stress_service=SyllableStressService(),
+            renderer=get_intoned_renderer(),
+        )
+
+        def _run_synthesis() -> Any:
+            try:
+                return synthesis_service.synthesize(
+                    text,
+                    phrase_id,
+                    pitch_targets=pitch_targets,
+                    calibration_id=calibration_id,
+                    bpm=bpm,
+                )
+            except TypeError as exc:
+                if "bpm" not in str(exc) and "unexpected keyword" not in str(exc):
+                    raise
+                # Custom/stub services without a bpm parameter.
+                return synthesis_service.synthesize(
+                    text,
+                    phrase_id,
+                    pitch_targets=pitch_targets,
+                    calibration_id=calibration_id,
+                )
+
+        return await run_in_threadpool(_run_synthesis)
+    except SynthesisDependencyError as exc:
+        raise _error(
+            _SYNTHESIS_DEPENDENCY_STATUS,
+            "SYNTHESIS_UNAVAILABLE",
+            "Local TTS, Praat, alignment, or another synthesis dependency is unavailable.",
+        ) from exc
+    except SynthesisError as exc:
+        raise _error(
+            _SYNTHESIS_ERROR_STATUS,
+            "SYNTHESIS_FAILED",
+            "Intoned audio synthesis failed; no phrase was marked ready.",
+        ) from exc
+    except Exception as exc:
+        raise _error(
+            _SYNTHESIS_ERROR_STATUS,
+            "SYNTHESIS_FAILED",
+            "Intoned audio synthesis failed; no phrase was marked ready.",
+        ) from exc
+
+
+def _build_preview_id(
+    *,
+    text: str,
+    bpm: float,
+    pitch_targets: PitchTargets | None,
+    calibration_id: str | None,
+    prompt_id: str | None,
+) -> str:
+    """Privacy-safe stable hash of every input that changes rendered audio."""
+
+    low_hz = pitch_targets.low_hz if pitch_targets is not None else F_LOW_HZ
+    high_hz = pitch_targets.high_hz if pitch_targets is not None else F_HIGH_HZ
+    payload = json.dumps(
+        [
+            "phrase-preview-v1",
+            text,
+            float(bpm),
+            float(low_hz),
+            float(high_hz),
+            calibration_id or "",
+            _SYNTHESIS_ENGINE,
+            prompt_id or "auto",
+        ],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _format_bpm_header(bpm: float) -> str:
+    value = float(bpm)
+    return str(int(value)) if value.is_integer() else f"{value:g}"
 
 
 # ---------------------------------------------------------------------------
@@ -408,21 +643,13 @@ async def create_phrase_endpoint(body: PhraseCreate) -> Phrase:
     phrase_id = str(uuid4())
     object_path = REFERENCE_OBJECT_PATH_TEMPLATE.format(phrase_id=phrase_id)
 
-    pitch_targets: PitchTargets | None = None
-    calibration_id: str | None = None
-    if body.calibration_id is not None:
-        calibration_id = body.calibration_id.strip()
-        _validate_calibration_uuid(calibration_id)
-        calibration = _resolve_calibration(calibration_id)
-        pitch_targets = PitchTargets(
-            low_hz=calibration.low_hz, high_hz=calibration.high_hz
-        )
+    calibration_id, pitch_targets = _resolve_calibration_inputs(body.calibration_id)
 
     bpm: float = float(body.bpm) if getattr(body, "bpm", None) is not None else float(_BPM)
     if not math.isfinite(bpm) or bpm <= 0:
         raise _invalid_phrase("bpm must be a positive finite number.")
 
-    engine = "soulx"
+    engine = _SYNTHESIS_ENGINE
     soulx_prompt_id = _resolve_soulx_prompt_id(pitch_targets)
 
     # Reuse an identical calibrated render when one already exists:
@@ -461,52 +688,14 @@ async def create_phrase_endpoint(body: PhraseCreate) -> Phrase:
     if reuse_ok:
         return existing
 
-    try:
-        synthesis_service = IntonedSynthesisService(
-            stress_service=SyllableStressService(),
-            renderer=get_intoned_renderer(),
-        )
-
-        def _run_synthesis() -> Any:
-            try:
-                return synthesis_service.synthesize(
-                    text,
-                    phrase_id,
-                    pitch_targets=pitch_targets,
-                    calibration_id=calibration_id,
-                    bpm=bpm,
-                )
-            except TypeError as exc:
-                if "bpm" not in str(exc) and "unexpected keyword" not in str(exc):
-                    raise
-                # Custom/stub services without a bpm parameter.
-                return synthesis_service.synthesize(
-                    text,
-                    phrase_id,
-                    pitch_targets=pitch_targets,
-                    calibration_id=calibration_id,
-                )
-
-        audio = await run_in_threadpool(_run_synthesis)
-        soulx_prompt_id = getattr(audio, "soulx_prompt_id", None)
-    except SynthesisDependencyError as exc:
-        raise _error(
-            _SYNTHESIS_DEPENDENCY_STATUS,
-            "SYNTHESIS_UNAVAILABLE",
-            "Local TTS, Praat, alignment, or another synthesis dependency is unavailable.",
-        ) from exc
-    except SynthesisError as exc:
-        raise _error(
-            _SYNTHESIS_ERROR_STATUS,
-            "SYNTHESIS_FAILED",
-            "Intoned audio synthesis failed; no phrase was marked ready.",
-        ) from exc
-    except Exception as exc:
-        raise _error(
-            _SYNTHESIS_ERROR_STATUS,
-            "SYNTHESIS_FAILED",
-            "Intoned audio synthesis failed; no phrase was marked ready.",
-        ) from exc
+    audio = await _synthesize_phrase_audio(
+        text,
+        phrase_id,
+        pitch_targets=pitch_targets,
+        calibration_id=calibration_id,
+        bpm=bpm,
+    )
+    soulx_prompt_id = getattr(audio, "soulx_prompt_id", None)
 
     # Synthesis produces no phrase row/object yet.  Any upload error cleans up
     # any partial object; no phrase row can claim ready audio on upload failure.
@@ -577,6 +766,98 @@ async def create_phrase_endpoint(body: PhraseCreate) -> Phrase:
             "DATABASE_INSERT_FAILED",
             "Generated phrase persistence failed; partial uploads were cleaned up.",
         ) from exc
+
+
+@router.post(
+    "/phrases/preview",
+    response_class=Response,
+    responses={
+        200: {
+            "description": "Transient intoned phrase audio (raw WAV bytes, never persisted).",
+            "content": {
+                AUDIO_MIME_TYPE: {
+                    "schema": {"type": "string", "format": "binary"},
+                }
+            },
+        }
+    },
+)
+async def preview_phrase_endpoint(body: PhrasePreviewCreate) -> Response:
+    """Synthesize and return draft phrase audio without any persistence.
+
+    No phrase row, Storage upload, therapy session/attempt, score, or History
+    entry is created.  A bounded in-memory TTL/LRU cache (idle 10 minutes,
+    max 32 entries / 32 MiB) avoids regenerating expensive SoulX audio for
+    repeated taps; it disappears with the process and is never persisted.
+    """
+
+    text, syllable_count = _validate_phrase_text_details(body.text)
+    calibration_id, pitch_targets = _resolve_calibration_inputs(body.calibration_id)
+
+    bpm: float = float(body.bpm) if body.bpm is not None else float(_BPM)
+    if not math.isfinite(bpm) or bpm <= 0:
+        raise _invalid_phrase("bpm must be a positive finite number.")
+
+    prompt_id = _resolve_soulx_prompt_id(pitch_targets)
+    preview_id = _build_preview_id(
+        text=text,
+        bpm=bpm,
+        pitch_targets=pitch_targets,
+        calibration_id=calibration_id,
+        prompt_id=prompt_id,
+    )
+
+    cache_status = "miss"
+    entry = _preview_cache.get(preview_id)
+    if entry is None:
+        # Single-flight: at most one GPU render per preview hash at a time.
+        await run_in_threadpool(_preview_locks.acquire, preview_id)
+        try:
+            entry = _preview_cache.get(preview_id)
+            if entry is not None:
+                cache_status = "hit"
+            else:
+                audio = await _synthesize_phrase_audio(
+                    text,
+                    f"preview-{preview_id[:32]}",
+                    pitch_targets=pitch_targets,
+                    calibration_id=calibration_id,
+                    bpm=bpm,
+                )
+                wav_bytes = bytes(audio.wav_bytes) if audio.wav_bytes else b""
+                rendered_syllables = len(audio.plan.syllables)
+                if not wav_bytes or rendered_syllables <= 0:
+                    raise _error(
+                        _SYNTHESIS_ERROR_STATUS,
+                        "SYNTHESIS_FAILED",
+                        "Intoned audio synthesis failed; no phrase was marked ready.",
+                    )
+                if rendered_syllables != syllable_count:
+                    raise _error(
+                        _SYNTHESIS_ERROR_STATUS,
+                        "SYNTHESIS_FAILED",
+                        "Syllable metadata counts did not match.",
+                    )
+                _preview_cache.put(preview_id, wav_bytes, syllable_count)
+                entry = _PreviewCacheEntry(
+                    wav_bytes=wav_bytes,
+                    syllable_count=syllable_count,
+                    last_used_at=time.monotonic(),
+                )
+        finally:
+            _preview_locks.release(preview_id)
+    else:
+        cache_status = "hit"
+
+    headers = {
+        "Cache-Control": "no-store",
+        "X-Preview-Id": preview_id,
+        "X-Syllable-Count": str(entry.syllable_count),
+        "X-BPM": _format_bpm_header(bpm),
+        "X-Preview-Cache": cache_status,
+        "Content-Disposition": 'inline; filename="preview.wav"',
+    }
+    return Response(content=entry.wav_bytes, media_type=AUDIO_MIME_TYPE, headers=headers)
 
 
 @router.get("/phrases")

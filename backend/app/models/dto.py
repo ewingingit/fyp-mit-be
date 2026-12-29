@@ -17,6 +17,13 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
+from ..core.constants import (
+    PHRASE_BPM_MAX,
+    PHRASE_BPM_MIN,
+    PHRASE_PREVIEW_BPM_MAX,
+    PHRASE_PREVIEW_BPM_MIN,
+)
+
 SyllableStress = Literal["low", "high"]
 AttemptPhaseNumber = Literal[3, 4, 5]
 
@@ -61,8 +68,27 @@ class PhraseCreate(BaseModel):
     text: str = Field(min_length=1)
     question_prompt: str | None = None
     calibration_id: str | None = None
-    bpm: float | None = Field(default=None, ge=30.0, le=200.0)
+    bpm: float | None = Field(
+        default=None, ge=PHRASE_BPM_MIN, le=PHRASE_BPM_MAX
+    )
     """Optional tempo; defaults to 55 BPM when omitted."""
+
+
+class PhrasePreviewCreate(BaseModel):
+    """Request body for transient ``POST /api/v1/phrases/preview``.
+
+    Mirrors only the phrase-create inputs that affect synthesized audio:
+    normalized ``text``, optional ``bpm`` (25-70, default 55), and optional
+    ``calibration_id`` resolved exactly like phrase creation. No persistence
+    fields (``question_prompt`` etc.) are accepted or stored.
+    """
+
+    text: str = Field(min_length=1)
+    calibration_id: str | None = None
+    bpm: float | None = Field(
+        default=None, ge=PHRASE_PREVIEW_BPM_MIN, le=PHRASE_PREVIEW_BPM_MAX
+    )
+    """Optional tempo; defaults to 55 BPM when omitted (preview range 25-70)."""
 
 
 class SessionCreate(BaseModel):
@@ -96,6 +122,7 @@ __all__ = [
     "ErrorDetail",
     "ErrorResponse",
     "PhraseCreate",
+    "PhrasePreviewCreate",
     "SessionCreate",
     "SyllableStress",
 ]

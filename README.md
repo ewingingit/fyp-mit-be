@@ -157,6 +157,7 @@ Options: `--comfortable-f0-hz HZ` renders against calibrated `low=HZ / high=+3 s
 |---|---|
 | `GET /health` | Liveness check |
 | `POST /api/v1/phrases` | Create + synthesize + cache an intoned phrase (201) |
+| `POST /api/v1/phrases/preview` | Transient Test Phrase audition: synthesize and stream WAV bytes with no DB/Storage persistence (200) |
 | `GET /api/v1/phrases` | List phrases |
 | `GET /api/v1/phrases/{phrase_id}/reference-audio` | Stream the phrase's reference WAV (404 if not ready) |
 | `POST /api/v1/calibrations` | Upload a sustained vowel; measure comfortable F0 and store calibration (201) |
@@ -184,7 +185,7 @@ JSON body (`PhraseCreate`); only `text` is required:
 | `text` | string | **yes** | Phrase to intone (whitespace-collapsed); non-empty, ≤200 chars, ≤32 syllables |
 | `question_prompt` | string \| null | no | Clinician prompt shown with the phrase; omit/null/blank → `"What would you like to say?"`; ≤500 chars |
 | `calibration_id` | string (UUID) \| null | no | `data.id` from `POST /calibrations`; renders at that patient's low/high F0 targets (and auto-selects the pitch-tiered SoulX prompt). Omit for the default 130.8/155.6 Hz melody. Unknown/malformed → 404 `CALIBRATION_NOT_FOUND` |
-| `bpm` | number | no | Tempo, 30–200; omit → 55 |
+| `bpm` | number | no | Tempo, 25–200; omit → 55 |
 
 Minimal (default melody/tempo):
 ```json
@@ -200,6 +201,22 @@ Calibrated:
 }
 ```
 Response is the stored `Phrase` (`id`, `bpm`, `syllables`, `syllable_onsets_ms`, `reference_f0_hz`, `reference_audio_path`, `synthesis_engine: "soulx"`, `soulx_prompt_id`, …) — save `id` as `phrase_id` for sessions.
+
+#### `POST /api/v1/phrases/preview` — transient Test Phrase audition (200, `audio/wav`)
+JSON body (`PhrasePreviewCreate`); only `text` is required. This endpoint never writes a phrase row or uploads to Storage and never creates a session/attempt/score/History entry. The response body is raw WAV bytes (not the JSON envelope) with `Cache-Control: no-store`, `X-Preview-Id` (stable SHA-256 of normalized text + BPM + resolved pitch targets + synthesis engine/prompt), `X-Syllable-Count`, `X-BPM`, and `X-Preview-Cache: hit|miss`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `text` | string | **yes** | Same normalization/limits as `POST /phrases` (non-empty, ≤200 chars, 1–32 syllables) |
+| `calibration_id` | string (UUID) \| null | no | Same lookup/errors as `POST /phrases` (404 `CALIBRATION_NOT_FOUND`, 503 `SUPABASE_UNAVAILABLE`) |
+| `bpm` | number | no | Preview tempo, 25–70; omit → 55 |
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/v1/phrases/preview \
+  -H 'Content-Type: application/json' \
+  -d '{"text":"I want water","bpm":55}' --output preview.wav
+```
+Successful previews may be served from a bounded, idle-TTL (10 min) in-memory cache per process (32 entries / 32 MiB max); expired entries are evicted automatically and nothing is written to the database. Errors use the standard `{code, message, data}` envelope (`INVALID_PHRASE`, `VALIDATION_ERROR`, `SYNTHESIS_UNAVAILABLE`, `SYNTHESIS_FAILED`, …).
 
 #### `GET /api/v1/phrases`
 No parameters. Returns a list of `Phrase` objects.
@@ -296,7 +313,7 @@ The "sentence generated" is the intoned reference WAV produced for each phrase (
 - `default_syllabification_backend()` — selects `cmudict` → `g2p_en` → deterministic heuristic fallback per word.
 
 ### 4. Pitch melody + beat timing (the intonation) — `backend/app/services/soulx_singer/score.py` + `backend/app/services/intoned_synthesis/intoned_synthesis.py` + `backend/app/core/constants.py`
-- `BPM = 55` and `T_BEAT_MS = 1090.9` are the defaults — one syllable per beat; output duration is exactly N beats. Tempo is parameterized end-to-end: `beat_ms_for_bpm(bpm)` / `beat_seconds_for_bpm(bpm)` in `core/constants.py`, threaded through `plan()`, `synthesize(..., bpm=...)`, metadata building, and verification (per-request `bpm` on `POST /api/v1/phrases`, 30–200).
+- `BPM = 55` and `T_BEAT_MS = 1090.9` are the defaults — one syllable per beat; output duration is exactly N beats. Tempo is parameterized end-to-end: `beat_ms_for_bpm(bpm)` / `beat_seconds_for_bpm(bpm)` in `core/constants.py`, threaded through `plan()`, `synthesize(..., bpm=...)`, metadata building, and verification (per-request `bpm` on `POST /api/v1/phrases`, 25–200, and 25–70 on transient `POST /api/v1/phrases/preview`).
 - `F_LOW_HZ = 130.8` (C3) and `F_HIGH_HZ = 155.6` (Eb3) — the two default melody notes; `f0_for_stress` picks one per syllable stress (or the calibrated pair).
 - `IntonedSynthesisService.synthesize(text, phrase_id, pitch_targets=None, calibration_id=None, bpm=BPM)` — orchestrates plan → F0 targets → SoulX metadata build → renderer/sidecar call → 24 kHz → 16 kHz resample → exact-beat trim/pad with cosine micro-fade → loudness normalization → WAV encode → shared verification.
 - Score builder: boundary-aware legato durations (`fill_ratio=1.0` mid-word with no `<SP>`, `0.92–0.95` at word/phrase boundaries plus `<SP>`), nearest-MIDI `note_pitch`, and a 50 fps `f0` contour with 40–80 ms S-curve glides while the middle 70–80% of each syllable stays flat at the target.
