@@ -170,6 +170,51 @@ def test_signup_profile_failure_deletes_auth_user(monkeypatch):
     assert calls == [USER_ID]
 
 
+def test_login_unconfirmed_email_returns_specific_error(client, monkeypatch):
+    def unconfirmed(email, password):
+        raise auth_service.EmailNotConfirmed("Confirm your email address before signing in.")
+
+    monkeypatch.setattr(auth_router, "auth_login", unconfirmed)
+
+    response = client.post(
+        "/api/v1/auth/login",
+        json={"email": "person@example.test", "password": "a-long-enough-password"},
+    )
+    assert response.status_code == 403
+    assert response.json() == {
+        "code": 403,
+        "message": "EMAIL_NOT_CONFIRMED: Confirm your email address before signing in.",
+        "data": None,
+    }
+
+
+def test_login_service_distinguishes_unconfirmed_email_from_bad_password(monkeypatch):
+    class SupabaseAuthError(Exception):
+        status = 400
+
+    unconfirmed = SupabaseAuthError("Email not confirmed")
+    unconfirmed.code = "email_not_confirmed"
+    unconfirmed.message = "Email not confirmed"
+
+    bad_password = SupabaseAuthError("Invalid login credentials")
+    bad_password.code = "invalid_credentials"
+    bad_password.message = "Invalid login credentials"
+
+    def auth_client_for(error):
+        auth = SimpleNamespace(
+            sign_in_with_password=lambda credentials: (_ for _ in ()).throw(error)
+        )
+        return SimpleNamespace(auth=auth)
+
+    monkeypatch.setattr(auth_service, "_new_auth_client", lambda: auth_client_for(unconfirmed))
+    with pytest.raises(auth_service.EmailNotConfirmed):
+        auth_service.login("person@example.test", "a-long-enough-password")
+
+    monkeypatch.setattr(auth_service, "_new_auth_client", lambda: auth_client_for(bad_password))
+    with pytest.raises(auth_service.InvalidCredentials):
+        auth_service.login("person@example.test", "a-long-enough-password")
+
+
 def test_demo_seed_refuses_production_before_auth_operations(monkeypatch):
     monkeypatch.setattr(config, "app_environment", "production")
     monkeypatch.setattr(auth_service, "get_supabase_client", lambda: pytest.fail("must not connect"))

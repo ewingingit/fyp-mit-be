@@ -14,6 +14,7 @@ from ..services.auth_service import (
     AuthUnavailable,
     AuthServiceError,
     AuthSession,
+    EmailNotConfirmed,
     InvalidCredentials,
     login as auth_login,
     logout as auth_logout,
@@ -25,6 +26,11 @@ router = APIRouter(prefix=f"{API_V1_PREFIX}/auth", tags=["auth"])
 
 
 def _service_error(exc: AuthServiceError) -> HTTPException:
+    if isinstance(exc, EmailNotConfirmed):
+        return HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "EMAIL_NOT_CONFIRMED", "message": str(exc)},
+        )
     if isinstance(exc, InvalidCredentials):
         return HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,

@@ -30,6 +30,10 @@ class InvalidCredentials(AuthServiceError):
     """Supabase rejected credentials or bearer token."""
 
 
+class EmailNotConfirmed(AuthServiceError):
+    """Supabase requires email confirmation before login."""
+
+
 class AuthUnavailable(AuthServiceError):
     """Auth/profile storage is unavailable or inconsistent."""
 
@@ -183,6 +187,12 @@ def _is_auth_rejection(exc: BaseException) -> bool:
     return isinstance(status_code, int) and 400 <= status_code < 500
 
 
+def _is_email_not_confirmed(exc: BaseException) -> bool:
+    code = str(getattr(exc, "code", "") or "").casefold()
+    message = str(getattr(exc, "message", "") or str(exc)).casefold()
+    return code == "email_not_confirmed" or "email not confirmed" in message
+
+
 def signup(email: str, password: str, role: Role) -> UserProfile | None:
     auth = _new_auth_client()
     normalized_email = email.strip().casefold()
@@ -236,6 +246,8 @@ def login(email: str, password: str) -> AuthSession:
     except AuthServiceError:
         raise
     except Exception as exc:
+        if _is_email_not_confirmed(exc):
+            raise EmailNotConfirmed("Confirm your email address before signing in.") from exc
         if _is_auth_rejection(exc):
             raise InvalidCredentials("Invalid email or password.") from exc
         raise AuthUnavailable("Authentication service is unavailable.") from exc
