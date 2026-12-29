@@ -175,6 +175,7 @@ Options: `--comfortable-f0-hz HZ` renders against calibrated `low=HZ / high=+3 s
 | `GET /api/v1/phrases` | List shared phrases, plus caller-owned/approved patient phrases when authenticated |
 | `GET /api/v1/phrases/{phrase_id}/reference-audio` | Stream the phrase's reference WAV (404 if not ready) |
 | `POST /api/v1/calibrations` | Upload a sustained vowel; measure comfortable F0 and store calibration (201) |
+| `GET /api/v1/calibrations` | List caller's calibrations newest first; clinicians may filter approved patients with `?patient_id=` |
 | `GET /api/v1/calibrations/{calibration_id}` | Fetch a stored calibration (404 if not found) |
 | `POST /api/v1/sessions` | Start a therapy session for a ready phrase (201) |
 | `GET /api/v1/sessions/{session_id}` | Session summary with phase attempts |
@@ -192,7 +193,7 @@ There are no synthesis-jobs endpoints; phrase creation is synchronous (create + 
 
 ### Request parameters by endpoint
 
-JSON bodies unless marked **multipart/form-data** (send files with form fields, not a JSON body). Path params are shown as `{name}`; there are no query params on any endpoint. Authenticate first via signup/login, then use `Authorization: Bearer <access_token>` for protected operations. Patient flow: `POST /calibrations` (optional) → copy its `data.id` into `calibration_id` on `POST /phrases` → copy the phrase `id` into `phrase_id` on `POST /sessions` → submit attempts under that session. Phrase endpoints return the `Phrase` object/list directly; calibration, session, and attempt endpoints return the `{code, message, data}` envelope — take ids from `data.id` there. A clinician must be approved by the patient before accessing patient-owned resources.
+JSON bodies unless marked **multipart/form-data** (send files with form fields, not a JSON body). Path params are shown as `{name}`; the only query parameter is the optional `patient_id` on `GET /api/v1/calibrations`. Authenticate first via signup/login, then use `Authorization: Bearer <access_token>` for protected operations. Patient flow: `POST /calibrations` (optional) → copy its `data.id` into `calibration_id` on `POST /phrases` → copy the phrase `id` into `phrase_id` on `POST /sessions` → submit attempts under that session. Phrase endpoints return the `Phrase` object/list directly; calibration, session, and attempt endpoints return the `{code, message, data}` envelope — take ids from `data.id` there. A clinician must be approved by the patient before accessing patient-owned resources.
 
 #### `GET /health`
 No parameters. Returns `{"status":"ok"}`.
@@ -254,6 +255,9 @@ Path param `phrase_id` = `id` from `POST /phrases`. No body/query. Streams the r
 curl -F recording=@vowel.wav -F 'metadata={"vowel":"aah"}' http://127.0.0.1:8000/api/v1/calibrations
 ```
 Response `data` contains `id` (→ use as `calibration_id` on phrase creation), `f0_hz`, `low_hz`, `high_hz`, `voiced_ratio`, `stability_semitones`.
+
+#### `GET /api/v1/calibrations` — calibration status/list (200)
+No body. Returns the standard envelope with `data` as an array of `VocalCalibration` objects ordered newest first. An uncalibrated patient gets `data: []`; otherwise `data[0]` is the latest calibration. Patients see only their own calibrations. Clinicians see calibrations for approved patients by default, or pass optional query `patient_id=<uuid>` to scope to one approved patient (malformed or unapproved → 404 `RESOURCE_NOT_FOUND`; repository failure → 503 `SUPABASE_UNAVAILABLE`).
 
 #### `GET /api/v1/calibrations/{calibration_id}`
 Path param `calibration_id` = `data.id` from the POST above. No body. 404 `CALIBRATION_NOT_FOUND` if unknown/malformed.

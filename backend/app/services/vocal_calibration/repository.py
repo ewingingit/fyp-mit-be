@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any, Final, Protocol
 
@@ -29,6 +29,7 @@ class CalibrationRepositoryUnavailable(CalibrationRepositoryError):
 
 class CalibrationRepository(Protocol):
     def get_calibration(self, calibration_id: str) -> VocalCalibration | None: ...
+    def list_calibrations(self, patient_ids: Sequence[str]) -> list[VocalCalibration]: ...
     def insert_calibration(self, payload: Mapping[str, Any]) -> VocalCalibration: ...
     def upload_calibration_recording(self, object_path: str, wav_bytes: bytes) -> None: ...
     def remove_calibration_recording(self, object_path: str) -> None: ...
@@ -98,6 +99,25 @@ class SupabaseCalibrationRepository:
             "Supabase returned an invalid calibration row."
         )
 
+    def list_calibrations(self, patient_ids: Sequence[str]) -> list[VocalCalibration]:
+        ids = [str(patient_id) for patient_id in patient_ids if patient_id]
+        if not ids:
+            return []
+        try:
+            response = (
+                self.client.from_(CALIBRATION_TABLE)
+                .select(CALIBRATION_SELECT_COLUMNS)
+                .in_("patient_id", ids)
+                .order("created_at", desc=True)
+                .execute()
+            )
+            data = response.data if response else None
+        except Exception as exc:
+            raise CalibrationRepositoryUnavailable(
+                "Supabase persistence is unavailable."
+            ) from exc
+        return [calibration_from_row(row) for row in _rows(data)]
+
     def insert_calibration(self, payload: Mapping[str, Any]) -> VocalCalibration:
         try:
             response = (
@@ -152,6 +172,18 @@ class InMemoryCalibrationRepository:
     def get_calibration(self, calibration_id: str) -> VocalCalibration | None:
         row = self.calibrations.get(calibration_id)
         return calibration_from_row(row) if row is not None else None
+
+    def list_calibrations(self, patient_ids: Sequence[str]) -> list[VocalCalibration]:
+        ids = {str(patient_id) for patient_id in patient_ids if patient_id}
+        if not ids:
+            return []
+        rows = [
+            row
+            for row in self.calibrations.values()
+            if str(row.get("patient_id") or "") in ids
+        ]
+        rows.sort(key=lambda row: str(row.get("created_at") or ""), reverse=True)
+        return [calibration_from_row(row) for row in rows]
 
     def insert_calibration(self, payload: Mapping[str, Any]) -> VocalCalibration:
         row = dict(payload)

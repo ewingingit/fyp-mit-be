@@ -46,6 +46,7 @@ def test_persistent_patient_data_routes_require_authentication() -> None:
         ("post", "/api/v1/phrases", {"json": {"text": "I want water"}}),
         ("post", "/api/v1/phrases/preview", {"json": {"text": "I want water", "calibration_id": "anything"}}),
         ("post", "/api/v1/calibrations", {}),
+        ("get", "/api/v1/calibrations", {}),
         ("get", "/api/v1/calibrations/00000000-0000-4000-8000-000000000000", {}),
         ("post", "/api/v1/sessions", {"json": {"phrase_id": "not-checked"}}),
         ("get", "/api/v1/sessions/abc", {}),

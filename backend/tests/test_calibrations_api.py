@@ -22,6 +22,7 @@ from fastapi.testclient import TestClient
 import backend.app.routers.calibrations as cal_module
 from backend.app.auth import get_current_user
 from backend.app.models.dto import UserProfile
+from backend.app.services import patient_access
 from backend.app.services.create_sentence.audio_utils import encode_wav_bytes
 from backend.app.services.vocal_calibration.repository import (
     CalibrationRepositoryUnavailable,
@@ -101,6 +102,108 @@ def test_post_calibration_happy_path(client: TestClient, repo: InMemoryCalibrati
     stored_recording = repo.recordings[data["recording_path"]]
     assert stored_recording
     assert stored_recording[:4] == b"RIFF"
+
+
+def test_list_calibrations_scoped_to_current_patient(
+    client: TestClient,
+    repo: InMemoryCalibrationRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client.app.dependency_overrides[get_current_user] = lambda: UserProfile(
+        user_id="11111111-1111-4111-8111-111111111111",
+        email="patient@example.test",
+        role="patient",
+    )
+    first = _post(client, wav_bytes(110.0)).json()["data"]
+    second = _post(client, wav_bytes(120.0)).json()["data"]
+
+    listed = client.get("/api/v1/calibrations")
+    assert listed.status_code == 200
+    ids = [item["id"] for item in listed.json()["data"]]
+    assert ids == [second["id"], first["id"]]
+
+    client.app.dependency_overrides[get_current_user] = lambda: UserProfile(
+        user_id="33333333-3333-4333-8333-333333333333",
+        email="other@example.test",
+        role="patient",
+    )
+    other = client.get("/api/v1/calibrations")
+    assert other.status_code == 200
+    assert other.json()["data"] == []
+
+    monkeypatch.setattr(cal_module, "patient_ids_for_clinician", lambda clinician_id: [])
+    client.app.dependency_overrides[get_current_user] = lambda: UserProfile(
+        user_id="22222222-2222-4222-8222-222222222222",
+        email="clinician@example.test",
+        role="clinician",
+    )
+    clinician = client.get("/api/v1/calibrations")
+    assert clinician.status_code == 200
+    assert clinician.json()["data"] == []
+
+
+def test_list_calibrations_repository_failure_returns_503(
+    client: TestClient, repo: InMemoryCalibrationRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _fail(patient_ids):
+        raise CalibrationRepositoryUnavailable("list failed")
+
+    monkeypatch.setattr(repo, "list_calibrations", _fail)
+    response = client.get("/api/v1/calibrations")
+    assert response.status_code == 503
+    assert _detail(response)["code"] == "SUPABASE_UNAVAILABLE"
+
+
+def test_list_calibrations_patient_id_query_requires_ownership(
+    client: TestClient, repo: InMemoryCalibrationRepository
+) -> None:
+    created = _post(client, wav_bytes(110.0)).json()["data"]
+    patient_id = "11111111-1111-4111-8111-111111111111"
+    other_patient_id = "33333333-3333-4333-8333-333333333333"
+
+    own = client.get(f"/api/v1/calibrations?patient_id={patient_id}")
+    assert own.status_code == 200
+    assert [item["id"] for item in own.json()["data"]] == [created["id"]]
+
+    denied = client.get(f"/api/v1/calibrations?patient_id={other_patient_id}")
+    assert denied.status_code == 404
+    assert _detail(denied)["code"] == "RESOURCE_NOT_FOUND"
+
+    malformed = client.get("/api/v1/calibrations?patient_id=not-a-uuid")
+    assert malformed.status_code == 404
+    assert _detail(malformed)["code"] == "RESOURCE_NOT_FOUND"
+
+
+def test_list_calibrations_clinician_can_filter_to_approved_patient(
+    client: TestClient, repo: InMemoryCalibrationRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    created = _post(client, wav_bytes(110.0)).json()["data"]
+    patient_id = "11111111-1111-4111-8111-111111111111"
+    other_patient_id = "33333333-3333-4333-8333-333333333333"
+    clinician_id = "22222222-2222-4222-8222-222222222222"
+    client.app.dependency_overrides[get_current_user] = lambda: UserProfile(
+        user_id=clinician_id,
+        email="clinician@example.test",
+        role="clinician",
+    )
+    monkeypatch.setattr(
+        patient_access,
+        "has_approved_relationship",
+        lambda c, p: c == clinician_id and p == patient_id,
+    )
+
+    allowed = client.get(f"/api/v1/calibrations?patient_id={patient_id}")
+    assert allowed.status_code == 200
+    assert [item["id"] for item in allowed.json()["data"]] == [created["id"]]
+
+    monkeypatch.setattr(cal_module, "patient_ids_for_clinician", lambda _clinician_id: [patient_id])
+    approved_patients = client.get("/api/v1/calibrations")
+    assert approved_patients.status_code == 200
+    assert [item["id"] for item in approved_patients.json()["data"]] == [created["id"]]
+
+    denied = client.get(f"/api/v1/calibrations?patient_id={other_patient_id}")
+    assert denied.status_code == 404
+    assert _detail(denied)["code"] == "RESOURCE_NOT_FOUND"
 
 
 def test_get_calibration_returns_200_and_404(client: TestClient) -> None:

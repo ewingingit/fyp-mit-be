@@ -6,6 +6,9 @@ Routes (prefix ``/api/v1``):
   normalizes the sustained vowel to 16 kHz mono WAV, measures comfortable F0
   (pyin median + stability), uploads the WAV to the private ``calibrations``
   bucket, and inserts a ``vocal_calibrations`` row.
+* ``GET /calibrations`` lists the caller's calibrations newest first. Patients
+  see their own; clinicians may filter by an approved patient with the optional
+  ``patient_id`` query parameter, otherwise they see approved patients' rows.
 * ``GET /calibrations/{calibration_id}`` returns the stored calibration.
 
 All DB/storage access goes through a dependency-injected
@@ -25,14 +28,15 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
 from starlette.concurrency import run_in_threadpool
 
 from ..core.constants import API_V1_PREFIX, calibration_object_path
 from ..auth import get_current_user
 from ..models import ApiResponse
 from ..models.dto import UserProfile
-from ..services.patient_access import require_patient_access
+from ..services.patient_access import normalize_uuid, require_patient_access
+from ..services.relationship_service import patient_ids_for_clinician
 from ..services.attempt_service.attempt_service import (
     api_error,
     invalid_audio,
@@ -273,6 +277,45 @@ async def create_calibration(
     )
 
 
+@router.get("/calibrations", response_model=ApiResponse)
+async def list_calibrations(
+    patient_id: str | None = Query(default=None),
+    repository: CalibrationRepository = Depends(get_repository),  # noqa: B008 - FastAPI DI
+    user: UserProfile = Depends(get_current_user),  # noqa: B008 - FastAPI DI
+) -> ApiResponse:
+    if patient_id is not None:
+        normalized_id = normalize_uuid(patient_id)
+        require_patient_access(user, normalized_id)
+        patient_ids = [normalized_id] if normalized_id is not None else []
+    elif user.role == "patient":
+        patient_ids = [user.user_id]
+    else:
+        patient_ids = patient_ids_for_clinician(user.user_id)
+
+    try:
+        calibrations = repository.list_calibrations(patient_ids)
+    except CalibrationRepositoryUnavailable as exc:
+        raise api_error(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "SUPABASE_UNAVAILABLE",
+            "Supabase persistence is unavailable.",
+        ) from exc
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001 - safe repository failure
+        raise api_error(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "SUPABASE_UNAVAILABLE",
+            "Supabase persistence is unavailable.",
+        ) from exc
+
+    return ApiResponse(
+        code=status.HTTP_200_OK,
+        message="Calibrations retrieved successfully.",
+        data=[calibration.model_dump(mode="json") for calibration in calibrations],
+    )
+
+
 @router.get("/calibrations/{calibration_id}", response_model=ApiResponse)
 async def get_calibration(
     calibration_id: str,
@@ -308,6 +351,7 @@ __all__ = [
     "create_calibration",
     "get_calibration",
     "get_repository",
+    "list_calibrations",
     "register_calibrations_router",
     "router",
     "set_repository",

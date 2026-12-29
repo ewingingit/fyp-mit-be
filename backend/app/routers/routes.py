@@ -22,6 +22,7 @@ Endpoints (prefix ``/api/v1``):
 * ``GET    /phrases``
 * ``GET    /phrases/{phrase_id}/reference-audio``
 * ``POST   /calibrations``
+* ``GET    /calibrations``
 * ``GET    /calibrations/{calibration_id}``
 """
 

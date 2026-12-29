@@ -25,7 +25,7 @@ Verified against `MITApp-be` at commit `1a9bc49` (2026-12-27), including source,
 - **Phrases are synchronous**: `POST /api/v1/phrases` creates + renders + uploads + persists in one request. There are no synthesis job endpoints. Client timeout must be very generous (sidecar timeout default 120 s; consider ~150 s+ and an AbortController). Sidecar down/model loading/busy → `503 SYNTHESIS_UNAVAILABLE`; bad render/verification → `500 SYNTHESIS_FAILED`.
 - **Only Phases 3–5 are backend-scored.** There are no attempt endpoints for Phases 1–2. Frontend owns the Phase 1–2 UX/progression locally; backend sessions start at `current_phase: 1` and only update it once Phase 3/4/5 attempts are passed.
 - **Attempt scoring is asynchronous**: `POST /sessions/{id}/attempts` returns `201` with `evaluation_status: "pending"`. Poll `GET /attempts/{id}` until `completed` or `failed`. Then re-fetch the session for updated `current_phase`/scores/summary.
-- **No list/history endpoints for sessions.** There is no `GET /sessions`, no update/delete phrase, no get-phrase-by-id, no list-attempts. Keep session/attempt/phrase IDs in client storage (AsyncStorage/SQLite/file).
+- **No list/history endpoints for sessions.** There is no `GET /sessions`, no update/delete phrase, no get-phrase-by-id, no list-attempts. Keep session/attempt/phrase IDs in client storage (AsyncStorage/SQLite/file). Calibrations can be listed with `GET /api/v1/calibrations`.
 - Reference audio is **16 kHz mono 16-bit PCM WAV**, accessed only through `GET /phrases/{id}/reference-audio` (`reference_audio_path` is a private bucket path, not a URL). Response has no Range support — prefer downloading the WAV to a local file/blob for playback rather than relying on streaming/seeking.
 - CORS defaults allow only `http://localhost:8081`, `http://127.0.0.1:8081`, `http://localhost:19006`, `http://127.0.0.1:19006`; methods `GET, POST, DELETE, OPTIONS`; headers `Content-Type, Authorization`; credentials disabled. CORS matters for Expo Web; native Expo Go `fetch` is not CORS-restricted.
 - For a physical device, the backend must listen on the LAN (`uvicorn app.main:app --host 0.0.0.0 --port 8000`); the README's default `--port 8000` command binds `127.0.0.1` and is unreachable from a phone. Use `http://<PC-LAN-IP>:8000` (Android emulator: `http://10.0.2.2:8000`; iOS simulator: `http://127.0.0.1:8000`).
@@ -281,7 +281,7 @@ All timestamps are ISO-8601 UTC strings from Python `datetime.now(UTC).isoformat
 
 ## 6. Endpoint reference
 
-Flow of IDs: `POST /calibrations` → `data.id` as `calibration_id` on `POST /phrases` (optional) → `POST /phrases` → `id` as `phrase_id` on `POST /sessions` → `data.id` as `session_id` on `POST /sessions/{session_id}/attempts` → `data.id` as `attempt_id` on `GET /attempts/{attempt_id}` / `POST /attempts/{attempt_id}/override`.
+Flow of IDs: `POST /calibrations` → `data.id` as `calibration_id` on `POST /phrases` (optional); `GET /calibrations` lists the caller's calibrations newest first (optional `?patient_id=` for approved clinicians) → `POST /phrases` → `id` as `phrase_id` on `POST /sessions` → `data.id` as `session_id` on `POST /sessions/{session_id}/attempts` → `data.id` as `attempt_id` on `GET /attempts/{attempt_id}` / `POST /attempts/{attempt_id}/override`.
 
 ### `GET /health`
 
@@ -344,7 +344,11 @@ Example `FormData`: `recording` = file, `metadata` = `'{"vowel":"aah"}'`.
 
 Success 201 envelope: `message: "Calibration created successfully."`, `data: VocalCalibration`. Errors: `422 INVALID_METADATA` (missing/extra? invalid vowel/non-object/non-JSON), `422 EMPTY_AUDIO`, `422 UNSUPPORTED_RECORDING`, `422 AUDIO_TOO_SHORT` (<1 s), `422 AUDIO_TOO_LONG` (>15 s), `422 AUDIO_TOO_LARGE`, `422 CALIBRATION_NOT_VOICED` (<30 voiced pyin frames / silence), `422 CALIBRATION_UNSTABLE` (IQR >1 st or octave-cluster bimodal), `422 CALIBRATION_OUT_OF_RANGE` (median outside 65–330 Hz), `503 FFMPEG_UNAVAILABLE`, `500 STORAGE_UPLOAD_FAILED`, `500 DATABASE_INSERT_FAILED`.
 
-Behavior: ffmpeg normalize to 16 kHz mono WAV → trim edges → librosa.pyin median → derive `high = low * 2^(3/12)` → upload WAV to private `calibrations` bucket → insert `vocal_calibrations` row. Can take several seconds (ffmpeg + pyin); give a generous upload timeout. Not linked to any user/patient; store `data.id` in app state/storage.
+Behavior: ffmpeg normalize to 16 kHz mono WAV → trim edges → librosa.pyin median → derive `high = low * 2^(3/12)` → upload WAV to private `calibrations` bucket → insert `vocal_calibrations` row linked to the authenticated patient's `patient_id`. Can take several seconds (ffmpeg + pyin); give a generous upload timeout. Store `data.id` in app state/storage or discover it via `GET /calibrations`.
+
+### `GET /api/v1/calibrations` — list calibrations (200)
+
+No body. Optional query param `patient_id` (UUID) scopes a clinician to an approved patient. Returns envelope `message: "Calibrations retrieved successfully."`, `data: VocalCalibration[]` ordered newest first (empty when uncalibrated). Patients see only their own; clinicians see approved patients' rows or the requested approved patient. Malformed/unapproved `patient_id` → `404 RESOURCE_NOT_FOUND`; repo failure → `503 SUPABASE_UNAVAILABLE`.
 
 ### `GET /api/v1/calibrations/{calibration_id}` (200)
 
@@ -491,7 +495,7 @@ Success envelope `message: "Attempt retrieved successfully."`, `data: AttemptRes
   - supports `AbortController` timeouts per endpoint: phrase create ~150 s+; calibration ~60 s; attempt upload ~60 s; small GETs ~10–15 s. Do not retry `POST /phrases` blindly without dedupe awareness (each call may trigger GPU work; identical params cache-hit after success).
   - handles multipart by passing `FormData` with no `Content-Type` header.
 - Polling helper for attempts: `useAttemptPolling(attemptId)` with initial delay ~500–800 ms, interval ~1 s, backoff to ~2 s, max ~60–90 s; terminal states `completed|failed`; on terminal re-fetch session. Persist in-progress attempt ID so reload resumes polling.
-- Local persistence: AsyncStorage/SQLite for `calibrationId`, saved phrase IDs (also `GET /phrases` returns catalogue), `sessionId`, latest attempt IDs per session. No server history listing exists.
+- Local persistence: AsyncStorage/SQLite for `calibrationId`, saved phrase IDs (also `GET /phrases` returns catalogue), `sessionId`, latest attempt IDs per session. No server session history listing exists; `GET /calibrations` lists the caller's calibrations newest first.
 
 ### Suggested TypeScript contracts (mirror backend exactly)
 
