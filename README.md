@@ -15,7 +15,6 @@ All API routes live under `/api/v1`. Interactive docs are at `/docs` when the se
 
 ```text
 .
-supabase/migrations/20261208000000_mit_prototype.sql
 backend/
   .env.example
   requirements.txt
@@ -70,7 +69,7 @@ backend/
 
 - **Python 3.11+** (3.12 known-working); `pip`; a venv.
 - **ffmpeg + ffprobe** on PATH; required for Phase 3-5 attempt audio normalization. Override with `FFMPEG_BINARY` / `FFPROBE_BINARY`.
-- A **Supabase** project (URL + service role key) with the prototype schema applied.
+- A **Supabase** project (URL, anon key, and server-only service-role key). Auth profiles require the migration noted below.
 - **SoulX-Singer GPU sidecar** (local): the sole intoned-synthesis renderer. It runs upstream SoulX-Singer in a separate Python 3.10 + CUDA environment (WSL2 Ubuntu or Docker), needs ~12 GB VRAM, and serves the model on `http://127.0.0.1:8010` with the checkpoint loaded once at startup. See [soulx_service/README.md](soulx_service/README.md) and [docs/soul-singerX.md](docs/soul-singerX.md) §10 for setup. There is no cloud TTS or fabricated-audio fallback; sidecar downtime returns 503 `SYNTHESIS_UNAVAILABLE`.
 
 ## Setup
@@ -93,7 +92,10 @@ Copy-Item .env.example .env
 | Variable | Purpose |
 |---|---|
 | `SUPABASE_URL` | Supabase project URL (all DB/storage endpoints) |
+| `SUPABASE_ANON_KEY` | Supabase public/anon key used by backend Auth operations; do not expose to app clients |
 | `SUPABASE_SERVICE_ROLE_KEY` | Server-only service-role key; never expose to clients |
+| `APP_ENVIRONMENT` | Environment name; set exactly `production` in production to disable demo seeding (default `development`) |
+| `MIT_DEMO_PASSWORD` | Local-only disposable password for demo account seeding; 12–128 characters, never commit |
 | `SOULX_ENDPOINT` | GPU sidecar base URL (default `http://127.0.0.1:8010`) |
 | `SOULX_PROMPT_ID` | `auto` (pitch-tiered prompt selection) or an explicit prompt ID from `soulx_service/prompts/` |
 | `SOULX_CONTROL` | `melody` (default, per-frame F0 contour) or `score` (A/B only) |
@@ -107,7 +109,19 @@ Sidecar-only settings (`SOULX_HOME`, `SOULX_MODEL_PATH`, `SOULX_PROMPTS_DIR`, `S
 
 ## Database
 
-Apply `supabase/migrations/20261208000000_mit_prototype.sql` (creates `phrases`, `therapy_sessions`, `phase_attempts`, private Storage buckets `phrases` and `recordings`, and RLS), then `supabase/migrations/20261219000000_vocal_calibration.sql` (adds `vocal_calibrations`, the nullable `phrases.calibration_id`/`target_low_hz`/`target_high_hz` columns, and the private `calibrations` bucket), then `supabase/migrations/20261221000000_legato_bpm_kokoro_voice.sql` (relaxes the fixed `bpm=55` check to 30–200 BPM and adds the nullable `vocal_calibrations.kokoro_voice` legacy column), then `supabase/migrations/20261221000001_synthesis_engine.sql` (adds `phrases.synthesis_engine` and `phrases.soulx_prompt_id` for cache isolation), then `supabase/migrations/20261222000000_drop_kokoro_voice.sql` (drops the deprecated `vocal_calibrations.kokoro_voice` column). Migrations are not applied automatically.
+SQL migrations live in `backend/app/db/supabase/migrations/` and are not applied automatically. Apply them in timestamp order to a disposable local Supabase project first. Authentication requires `20261229000000_user_profiles.sql`; ownership and clinician relationships require `20261229010000_patient_ownership_and_relationships.sql`. Do not run migrations against a remote project without explicit review and deployment approval.
+
+### Authentication and patient access
+
+- Routes: `POST /api/v1/auth/signup`, `/login`, `/refresh`, `/logout`; `GET /api/v1/auth/me`. Signup role allowlist is `patient | clinician`; password length is 12–128 characters.
+- Signup returns a generic `202 {accepted:true}` result to avoid email enumeration. If email confirmation is enabled, confirm email then log in.
+- Login/refresh return access and refresh tokens plus expiry metadata. Store both in platform secure storage; send access token as `Authorization: Bearer <access_token>`. On logout, always delete local tokens. Supabase access tokens remain valid until expiry even after refresh-session revocation.
+- Demo identities are optional local fixtures. Set local `MIT_DEMO_PASSWORD` then run `python -m backend.app.scripts.seed_demo_accounts` from repository root. Seeder is idempotent and refuses `APP_ENVIRONMENT=production`.
+- Patients own their calibrations, generated phrases, and therapy sessions; attempt access is derived from its session. Patients may create clinician access requests, approve/reject pending requests, and revoke approved access. A clinician can view only patients with an active approved relationship; only clinicians can perform attempt overrides.
+- Routes: `POST/GET /api/v1/clinician-patient-requests`, `POST /api/v1/clinician-patient-requests/{request_id}/approve|reject`, `DELETE /api/v1/clinician-patient-relationships/{clinician_id}`, and clinician-only `GET /api/v1/patients` for approved patients. Protected patient-data routes require `Authorization: Bearer <access_token>`.
+- Health and shared uncalibrated phrase reads/audio remain public. Uncalibrated transient preview is public; preview using a personal calibration requires the owning patient's token. Patient-owned/calibration-dependent phrases are visible only to their patient and approved clinicians.
+- Stage 2 adds `20261229010000_patient_ownership_and_relationships.sql`. Apply migrations in timestamp order from `backend/app/db/supabase/migrations/` to a disposable local project first. Existing sessions and calibrations are left with `patient_id = NULL` and therefore return 404 to all users; do not assign legacy data based on guesswork. Recover such records only through a separately reviewed, identity-verified backfill.
+- Do not use the service-role key in clients. SQL migrations are not applied by the application and have not been deployed to any Supabase project.
 
 ## Start the server
 
@@ -158,7 +172,7 @@ Options: `--comfortable-f0-hz HZ` renders against calibrated `low=HZ / high=+3 s
 | `GET /health` | Liveness check |
 | `POST /api/v1/phrases` | Create + synthesize + cache an intoned phrase (201) |
 | `POST /api/v1/phrases/preview` | Transient Test Phrase audition: synthesize and stream WAV bytes with no DB/Storage persistence (200) |
-| `GET /api/v1/phrases` | List phrases |
+| `GET /api/v1/phrases` | List shared phrases, plus caller-owned/approved patient phrases when authenticated |
 | `GET /api/v1/phrases/{phrase_id}/reference-audio` | Stream the phrase's reference WAV (404 if not ready) |
 | `POST /api/v1/calibrations` | Upload a sustained vowel; measure comfortable F0 and store calibration (201) |
 | `GET /api/v1/calibrations/{calibration_id}` | Fetch a stored calibration (404 if not found) |
@@ -167,12 +181,18 @@ Options: `--comfortable-f0-hz HZ` renders against calibrated `low=HZ / high=+3 s
 | `POST /api/v1/sessions/{session_id}/attempts` | Submit a phase recording (multipart) + metadata JSON; scoring runs in background (201) |
 | `GET /api/v1/attempts/{attempt_id}` | Attempt result / scores |
 | `POST /api/v1/attempts/{attempt_id}/override` | Clinician override of pass/overridden only |
+| `POST /api/v1/clinician-patient-requests` | Clinician requests access to a patient by profile UUID |
+| `GET /api/v1/clinician-patient-requests` | List incoming (patient) or outgoing (clinician) requests |
+| `POST /api/v1/clinician-patient-requests/{request_id}/approve` | Patient approves pending clinician access |
+| `POST /api/v1/clinician-patient-requests/{request_id}/reject` | Patient rejects pending clinician access |
+| `DELETE /api/v1/clinician-patient-relationships/{clinician_id}` | Patient revokes approved clinician access |
+| `GET /api/v1/patients` | Clinician lists approved patient profiles |
 
 There are no synthesis-jobs endpoints; phrase creation is synchronous (create + synthesize + cache in one request, running the sidecar call in a threadpool). Sidecar unavailable/not loaded → **503 `SYNTHESIS_UNAVAILABLE`**; bad output or failed verification → **500 `SYNTHESIS_FAILED`** (no phrase row is kept ready).
 
 ### Request parameters by endpoint
 
-JSON bodies unless marked **multipart/form-data** (send files with form fields, not a JSON body). Path params are shown as `{name}`; there are no query params on any endpoint. Typical flow: `POST /calibrations` (optional) → copy its `data.id` into `calibration_id` on `POST /phrases` → copy the phrase `id` into `phrase_id` on `POST /sessions` → submit attempts under that session. Phrase endpoints return the `Phrase` object/list directly; calibration, session, and attempt endpoints return the `{code, message, data}` envelope — take ids from `data.id` there.
+JSON bodies unless marked **multipart/form-data** (send files with form fields, not a JSON body). Path params are shown as `{name}`; there are no query params on any endpoint. Authenticate first via signup/login, then use `Authorization: Bearer <access_token>` for protected operations. Patient flow: `POST /calibrations` (optional) → copy its `data.id` into `calibration_id` on `POST /phrases` → copy the phrase `id` into `phrase_id` on `POST /sessions` → submit attempts under that session. Phrase endpoints return the `Phrase` object/list directly; calibration, session, and attempt endpoints return the `{code, message, data}` envelope — take ids from `data.id` there. A clinician must be approved by the patient before accessing patient-owned resources.
 
 #### `GET /health`
 No parameters. Returns `{"status":"ok"}`.

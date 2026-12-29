@@ -21,7 +21,9 @@ class Config(BaseSettings):
     debug: bool = False
 
     supabase_url: str = ""
+    supabase_anon_key: str = ""
     supabase_service_role_key: str = ""
+    app_environment: str = "development"
 
     cors_allowed_origins: str = (
         "http://localhost:8081,"

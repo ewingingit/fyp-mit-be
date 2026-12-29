@@ -26,7 +26,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=config.cors_origin_list,
     allow_credentials=False,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization"],
 )
 
@@ -44,6 +44,7 @@ async def http_exception_handler(request: Request, exc: HTTPException) -> JSONRe
     return JSONResponse(
         status_code=exc.status_code,
         content={"code": exc.status_code, "message": message, "data": None},
+        headers=exc.headers,
     )
 
 

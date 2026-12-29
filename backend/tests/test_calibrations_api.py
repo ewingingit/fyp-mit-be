@@ -20,6 +20,8 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 import backend.app.routers.calibrations as cal_module
+from backend.app.auth import get_current_user
+from backend.app.models.dto import UserProfile
 from backend.app.services.create_sentence.audio_utils import encode_wav_bytes
 from backend.app.services.vocal_calibration.repository import (
     CalibrationRepositoryUnavailable,
@@ -59,6 +61,11 @@ def repo() -> InMemoryCalibrationRepository:
 def client(repo: InMemoryCalibrationRepository, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     app = FastAPI()
     app.include_router(cal_module.router)
+    app.dependency_overrides[get_current_user] = lambda: UserProfile(
+        user_id="11111111-1111-4111-8111-111111111111",
+        email="patient@example.test",
+        role="patient",
+    )
     monkeypatch.setattr(cal_module, "_repository", repo)
     return TestClient(app)
 
@@ -112,6 +119,21 @@ def test_get_calibration_returns_200_and_404(client: TestClient) -> None:
     malformed = client.get("/api/v1/calibrations/not-a-uuid")
     assert malformed.status_code == 404
     assert _detail(malformed)["code"] == "CALIBRATION_NOT_FOUND"
+
+
+def test_calibration_is_hidden_from_another_patient(client: TestClient) -> None:
+    created = _post(client, wav_bytes(110.0), {"vowel": "aah"})
+    assert created.status_code == 201, created.text
+    calibration_id = created.json()["data"]["id"]
+    assert "patient_id" not in created.json()["data"]
+    client.app.dependency_overrides[get_current_user] = lambda: UserProfile(
+        user_id="33333333-3333-4333-8333-333333333333",
+        email="other@example.test",
+        role="patient",
+    )
+
+    response = client.get(f"/api/v1/calibrations/{calibration_id}")
+    assert response.status_code == 404
 
 
 def test_post_empty_recording_returns_422(client: TestClient) -> None:

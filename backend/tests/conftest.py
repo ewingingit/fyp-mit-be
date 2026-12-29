@@ -18,6 +18,8 @@ if str(BACKEND_ROOT) not in sys.path:
 
 from backend.app.core.constants import API_V1_PREFIX, T_BEAT_MS  # noqa: E402
 from backend.app.routers import phrases as phrases_router_module  # noqa: E402
+from backend.app.auth import get_current_user, get_optional_current_user  # noqa: E402
+from backend.app.models.dto import UserProfile  # noqa: E402
 from backend.app.services.intoned_synthesis import intoned_synthesis as intoned_synthesis_module  # noqa: E402
 from backend.app.services.soulx_singer.renderer import FakeSoulXRenderer  # noqa: E402
 from backend.app.services.create_sentence.syllable_stress import SyllableStressService, HeuristicSyllabificationBackend  # noqa: E402
@@ -36,6 +38,7 @@ class FakePhrasesQuery:
         self.filters: list[tuple[str, str, Any]] = []
         self.limit_value: int | None = None
         self.single_flag: bool = False
+        self.ordering: tuple[str, bool] | None = None
 
     def select(self, *args: Any, **kwargs: Any) -> "FakePhrasesQuery":
         return self
@@ -63,6 +66,8 @@ class FakePhrasesQuery:
         return self
 
     def order(self, *args: Any, **kwargs: Any) -> "FakePhrasesQuery":
+        if args:
+            self.ordering = (str(args[0]), bool(kwargs.get("desc", False)))
         return self
 
     def single(self) -> "FakePhrasesQuery":
@@ -91,6 +96,9 @@ class FakePhrasesQuery:
                     for row in rows
                     if str(row.get(column, "")).strip().lower() == str(value).strip().lower()
                 ]
+        if self.ordering is not None:
+            column, descending = self.ordering
+            rows = sorted(rows, key=lambda row: str(row.get(column, "")), reverse=descending)
         if self.limit_value is not None:
             rows = rows[: self.limit_value]
         if self.single_flag:
@@ -140,6 +148,13 @@ def stress_service() -> SyllableStressService:
 def app() -> FastAPI:
     application = FastAPI()
     application.include_router(phrases_router_module.router)
+    test_user = UserProfile(
+        user_id="11111111-1111-4111-8111-111111111111",
+        email="patient@example.test",
+        role="patient",
+    )
+    application.dependency_overrides[get_current_user] = lambda: test_user
+    application.dependency_overrides[get_optional_current_user] = lambda: test_user
     return application
 
 

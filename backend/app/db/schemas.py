@@ -65,6 +65,7 @@ class Phrase(BaseModel):
     """A therapeutic phrase plus generated/reference intoned-audio metadata."""
 
     id: str
+    patient_id: str | None = Field(default=None, exclude=True)
     text: str
     question_prompt: str
     bpm: int = BPM
@@ -93,6 +94,7 @@ class VocalCalibration(BaseModel):
     """Comfortable-pitch calibration: measured F0 + derived low/high targets."""
 
     id: str
+    patient_id: str | None = Field(default=None, exclude=True)
     vowel: Literal["aah", "uhh"] = "aah"
     f0_hz: float
     low_hz: float
@@ -136,6 +138,7 @@ class TherapySession(BaseModel):
 
     id: str
     phrase_id: str
+    patient_id: str | None = Field(default=None, exclude=True)
     current_phase: PhaseNumber = 1
     status: SessionStatus = "in_progress"
     final_pronunciation_score: float | None = Field(default=None, ge=_SCORE_MIN, le=_SCORE_MAX)

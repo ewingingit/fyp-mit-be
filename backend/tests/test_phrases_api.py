@@ -304,6 +304,7 @@ def _seed_calibration(monkeypatch) -> InMemoryCalibrationRepository:
     repo.insert_calibration(
         {
             "id": _CALIB_ID,
+            "patient_id": "11111111-1111-4111-8111-111111111111",
             "vowel": "aah",
             "f0_hz": 98.0,
             "low_hz": 98.0,

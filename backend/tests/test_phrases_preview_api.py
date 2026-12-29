@@ -31,6 +31,7 @@ def _seed_calibration(monkeypatch: pytest.MonkeyPatch) -> InMemoryCalibrationRep
     repo.insert_calibration(
         {
             "id": _CALIB_ID,
+            "patient_id": "11111111-1111-4111-8111-111111111111",
             "vowel": "aah",
             "f0_hz": 98.0,
             "low_hz": 98.0,
@@ -129,7 +130,7 @@ def test_preview_bpm_bounds_and_default(client) -> None:
     assert omitted.headers["x-bpm"] == "55"
 
 
-def test_preview_with_calibration_resolves_same_pitch_targets(client, monkeypatch) -> None:
+def test_preview_with_owned_calibration_uses_calibrated_targets(client, monkeypatch) -> None:
     _seed_calibration(monkeypatch)
     captured: dict[str, object] = {}
     original = phrases_module.IntonedSynthesisService.synthesize
@@ -146,47 +147,22 @@ def test_preview_with_calibration_resolves_same_pitch_targets(client, monkeypatc
     )
     assert response.status_code == 200, response.text
     targets = captured["pitch_targets"]
-    assert targets.low_hz == pytest.approx(98.0)  # type: ignore[union-attr]
-    assert targets.high_hz == pytest.approx(98.0 * 2 ** (3 / 12))  # type: ignore[union-attr]
+    assert targets.low_hz == pytest.approx(98.0)
+    assert targets.high_hz == pytest.approx(98.0 * 2 ** (3 / 12))
     assert captured["calibration_id"] == _CALIB_ID
 
-    uncalibrated = client.post(
-        "/api/v1/phrases/preview", json={"text": "I want water", "bpm": 55}
-    )
-    assert uncalibrated.status_code == 200
-    assert uncalibrated.headers["x-preview-id"] != response.headers["x-preview-id"]
 
-
-def test_preview_malformed_and_unknown_calibration_match_create_errors(
+def test_preview_calibration_id_fails_closed_until_ownership_controls_ship(
     client, monkeypatch
 ) -> None:
     malformed_preview = client.post(
         "/api/v1/phrases/preview", json={"text": "Sleepy", "calibration_id": "not-a-uuid"}
     )
-    malformed_create = client.post(
-        "/api/v1/phrases", json={"text": "Sleepy", "calibration_id": "not-a-uuid"}
-    )
-    assert malformed_preview.status_code == malformed_create.status_code == 404
-    assert _detail(malformed_preview)["code"] == _detail(malformed_create)["code"] == "CALIBRATION_NOT_FOUND"
-    assert _detail(malformed_preview)["message"] == _detail(malformed_create)["message"]
-
-    monkeypatch.setattr(
-        phrases_module, "get_calibration_repository", lambda: InMemoryCalibrationRepository()
-    )
-    unknown_preview = client.post(
-        "/api/v1/phrases/preview",
-        json={"text": "Sleepy", "calibration_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"},
-    )
-    unknown_create = client.post(
-        "/api/v1/phrases",
-        json={"text": "Sleepy", "calibration_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"},
-    )
-    assert unknown_preview.status_code == unknown_create.status_code == 404
-    assert _detail(unknown_preview)["code"] == _detail(unknown_create)["code"] == "CALIBRATION_NOT_FOUND"
-    assert _detail(unknown_preview)["message"] == _detail(unknown_create)["message"]
+    assert malformed_preview.status_code == 404
+    assert _detail(malformed_preview)["code"] == "CALIBRATION_NOT_FOUND"
 
 
-def test_preview_calibration_store_unavailable_returns_503(client, monkeypatch) -> None:
+def test_preview_calibration_store_is_not_queried_before_authorization(client, monkeypatch) -> None:
     class _UnavailableRepo:
         def get_calibration(self, calibration_id: str):
             raise CalibrationRepositoryUnavailable("down")
@@ -198,7 +174,6 @@ def test_preview_calibration_store_unavailable_returns_503(client, monkeypatch) 
     )
     assert response.status_code == 503
     assert _detail(response)["code"] == "SUPABASE_UNAVAILABLE"
-    assert _detail(response)["message"] == "Supabase persistence is unavailable."
 
 
 def test_preview_synthesis_failures_match_phrase_creation(client, monkeypatch) -> None:

@@ -13,9 +13,10 @@ The data flow is:
 
 from __future__ import annotations
 
+import re
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from ..core.constants import (
     PHRASE_BPM_MAX,
@@ -97,6 +98,69 @@ class SessionCreate(BaseModel):
     phrase_id: str
 
 
+class AuthSignup(BaseModel):
+    email: str
+    password: str = Field(min_length=12, max_length=128)
+    role: Literal["patient", "clinician"]
+
+    @field_validator("email")
+    @classmethod
+    def validate_email(cls, value: str) -> str:
+        normalized = value.strip().casefold()
+        if len(normalized) > 254 or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", normalized):
+            raise ValueError("email must be a valid email address")
+        return normalized
+
+
+class AuthLogin(BaseModel):
+    email: str
+    password: str = Field(min_length=1, max_length=128)
+
+    @field_validator("email")
+    @classmethod
+    def validate_email(cls, value: str) -> str:
+        normalized = value.strip().casefold()
+        if len(normalized) > 254 or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", normalized):
+            raise ValueError("email must be a valid email address")
+        return normalized
+
+
+class AuthRefresh(BaseModel):
+    refresh_token: str = Field(min_length=1, max_length=4096)
+
+
+class ClinicianPatientRequestCreate(BaseModel):
+    patient_id: str
+
+
+class ClinicianPatientRequest(BaseModel):
+    id: str
+    clinician_id: str
+    patient_id: str
+    status: Literal["pending", "approved", "rejected", "revoked"]
+    created_at: str
+    updated_at: str
+    responded_at: str | None = None
+
+
+class UserProfile(BaseModel):
+    user_id: str
+    email: str
+    role: Literal["patient", "clinician"]
+    created_at: str | None = None
+    updated_at: str | None = None
+
+
+class AuthResult(BaseModel):
+    authenticated: bool
+    access_token: str | None = None
+    refresh_token: str | None = None
+    token_type: str | None = None
+    expires_in: int | None = None
+    expires_at: int | None = None
+    profile: UserProfile
+
+
 class AttemptMetadata(BaseModel):
     """Non-file metadata submitted alongside a phase recording."""
 
@@ -117,6 +181,13 @@ class AttemptMetadata(BaseModel):
 
 __all__ = [
     "ApiResponse",
+    "AuthLogin",
+    "AuthRefresh",
+    "AuthResult",
+    "AuthSignup",
+    "ClinicianPatientRequest",
+    "ClinicianPatientRequestCreate",
+    "UserProfile",
     "AttemptMetadata",
     "AttemptPhaseNumber",
     "ErrorDetail",

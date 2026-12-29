@@ -8,7 +8,12 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
-from backend.app.main import app
+from fastapi import FastAPI
+
+from backend.app.main import app as production_app
+from backend.app.auth import get_current_user
+from backend.app.models.dto import UserProfile
+from backend.app.routers import attempts as attempts_module
 from backend.app.routers.attempts import set_repository
 from backend.app.services.audio_normalization.audio_normalization import SHARED_TEMP_DIR
 from backend.app.services.create_sentence.audio_utils import encode_wav_bytes
@@ -53,6 +58,7 @@ def make_repository() -> tuple[InMemorySessionRepository, str, bytes]:
         "reference_f0_hz": f0s,
         "reference_audio_path": reference_path,
         "created_at": "2026-12-09T00:00:00Z",
+        "patient_id": "11111111-1111-4111-8111-111111111111",
     }
     repo.reference_audio[reference_path] = reference_bytes
     return repo, phrase_id, reference_bytes
@@ -62,7 +68,16 @@ def make_repository() -> tuple[InMemorySessionRepository, str, bytes]:
 def client_and_repo() -> tuple[TestClient, InMemorySessionRepository]:
     repo, _phrase_id, _reference = make_repository()
     set_repository(repo)
-    return TestClient(app), repo
+    # Exercise route business logic with a verified test identity; production
+    # bearer verification is covered by auth and application-route tests.
+    isolated_app = FastAPI(exception_handlers=production_app.exception_handlers)
+    isolated_app.include_router(attempts_module.router)
+    isolated_app.dependency_overrides[get_current_user] = lambda: UserProfile(
+        user_id="11111111-1111-4111-8111-111111111111",
+        email="patient@example.test",
+        role="patient",
+    )
+    return TestClient(isolated_app), repo
 
 
 def create_session(client: TestClient, repo: InMemorySessionRepository) -> str:
@@ -321,11 +336,22 @@ def test_duplicate_attempt_number_per_phase_not_overwrite_and_do_not_corrupt_oth
 
 
 def test_override_failed_attempt_no_score_fabrication_progression_summary_and_unknown_attempt(
-    client_and_repo: tuple[TestClient, InMemorySessionRepository],
+    client_and_repo: tuple[TestClient, InMemorySessionRepository], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from backend.app.services import patient_access
+
     client, repo = client_and_repo
     session_id = create_session(client, repo)
+    clinician = UserProfile(
+        user_id="22222222-2222-4222-8222-222222222222",
+        email="clinician@example.test",
+        role="clinician",
+    )
+    client.app.dependency_overrides[get_current_user] = lambda: clinician
+    monkeypatch.setattr(patient_access, "has_approved_relationship", lambda _clinician, _patient: True)
+    from backend.app.routers import attempts as attempts_module
 
+    attempts_module._default_repository = repo
     unknown = client.post(f"/api/v1/attempts/{uuid4()}/override")
     assert unknown.status_code == 404
     assert unknown.json()["message"].startswith("ATTEMPT_NOT_FOUND")
@@ -364,6 +390,87 @@ def test_override_failed_attempt_no_score_fabrication_progression_summary_and_un
     assert session["final_pronunciation_score"] is None
     assert session["final_prosody_score"] is None
     assert session["final_pitch_score"] is None
+
+
+def test_patient_cannot_read_another_patients_session_or_attempt(
+    client_and_repo: tuple[TestClient, InMemorySessionRepository],
+) -> None:
+    client, repo = client_and_repo
+    session_id = create_session(client, repo)
+    attempt_id = str(uuid4())
+    repo.attempts[attempt_id] = {
+        "id": attempt_id,
+        "session_id": session_id,
+        "phase_number": 3,
+        "attempt_number": 1,
+        "recording_path": None,
+        "tap_timestamps_ms": [],
+        "evaluation_status": "failed",
+        "pronunciation_score": None,
+        "prosody_score": None,
+        "pitch_score": None,
+        "passed": False,
+        "overridden": False,
+        "created_at": "2026-12-09T00:00:00Z",
+    }
+    client.app.dependency_overrides[get_current_user] = lambda: UserProfile(
+        user_id="33333333-3333-4333-8333-333333333333",
+        email="other-patient@example.test",
+        role="patient",
+    )
+
+    session_response = client.get(f"/api/v1/sessions/{session_id}")
+    attempt_response = client.get(f"/api/v1/attempts/{attempt_id}")
+    assert session_response.status_code == 404
+    assert attempt_response.status_code == 404
+
+
+def test_patient_cannot_override_attempt(
+    client_and_repo: tuple[TestClient, InMemorySessionRepository],
+) -> None:
+    client, repo = client_and_repo
+    session_id = create_session(client, repo)
+    attempt_id = str(uuid4())
+    repo.attempts[attempt_id] = {
+        "id": attempt_id,
+        "session_id": session_id,
+        "phase_number": 3,
+        "attempt_number": 1,
+        "recording_path": None,
+        "tap_timestamps_ms": [],
+        "evaluation_status": "failed",
+        "pronunciation_score": None,
+        "prosody_score": None,
+        "pitch_score": None,
+        "passed": False,
+        "overridden": False,
+        "created_at": "2026-12-09T00:00:00Z",
+    }
+    response = client.post(f"/api/v1/attempts/{attempt_id}/override")
+    assert response.status_code == 403
+    assert repo.attempts[attempt_id]["overridden"] is False
+
+
+def test_clinician_session_access_requires_approved_relationship(
+    client_and_repo: tuple[TestClient, InMemorySessionRepository], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend.app.services import patient_access
+
+    client, repo = client_and_repo
+    session_id = create_session(client, repo)
+    clinician = UserProfile(
+        user_id="22222222-2222-4222-8222-222222222222",
+        email="clinician@example.test",
+        role="clinician",
+    )
+    client.app.dependency_overrides[get_current_user] = lambda: clinician
+    monkeypatch.setattr(patient_access, "has_approved_relationship", lambda _clinician, _patient: False)
+    denied = client.get(f"/api/v1/sessions/{session_id}")
+    assert denied.status_code == 404
+
+    monkeypatch.setattr(patient_access, "has_approved_relationship", lambda _clinician, _patient: True)
+    allowed = client.get(f"/api/v1/sessions/{session_id}")
+    assert allowed.status_code == 200
 
 
 def test_no_temp_recordings_left_in_repo_and_secrets_not_returned(

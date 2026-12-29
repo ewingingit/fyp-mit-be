@@ -13,7 +13,7 @@ from ...supabase_client import get_supabase_client
 CALIBRATION_TABLE: Final[str] = "vocal_calibrations"
 
 CALIBRATION_SELECT_COLUMNS: Final[str] = (
-    "id,vowel,f0_hz,low_hz,high_hz,interval_semitones,voiced_ratio,"
+    "id,patient_id,vowel,f0_hz,low_hz,high_hz,interval_semitones,voiced_ratio,"
     "stability_semitones,voiced_frame_count,recording_duration_ms,"
     "recording_path,extractor_version,created_at"
 )
@@ -41,6 +41,7 @@ def calibration_from_row(row: Mapping[str, Any]) -> VocalCalibration:
     vowel = vowel_raw if vowel_raw in ("aah", "uhh") else "aah"
     return VocalCalibration(
         id=str(row.get("id") or ""),
+        patient_id=_optional_str(row.get("patient_id")),
         vowel=vowel,  # type: ignore[arg-type]
         f0_hz=float(row.get("f0_hz") or 0.0),
         low_hz=float(row.get("low_hz") or 0.0),
@@ -170,6 +171,12 @@ def _single_row(data: Any) -> dict[str, Any] | None:
     if isinstance(data, list):
         return data[0] if data and isinstance(data[0], dict) else None
     return data if isinstance(data, dict) else None
+
+
+def _rows(data: Any) -> list[Mapping[str, Any]]:
+    if isinstance(data, Mapping):
+        return [data]
+    return [row for row in data if isinstance(row, Mapping)] if isinstance(data, list) else []
 
 
 def _optional_str(value: Any) -> str | None:

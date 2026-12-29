@@ -43,7 +43,10 @@ from fastapi import (
 from starlette.concurrency import run_in_threadpool
 
 from ..core.constants import API_V1_PREFIX, recording_object_path
+from ..auth import get_current_user
 from ..models import ApiResponse, SessionCreate
+from ..models.dto import UserProfile
+from ..services.patient_access import require_patient_access
 from ..services.attempt_service.attempt_service import (
     PHRASE_NOT_FOUND_MESSAGE,
     UNKNOWN_ATTEMPT_MESSAGE,
@@ -109,7 +112,10 @@ def register_attempts_router(app: Any) -> None:
 async def create_session(
     body: SessionCreate,
     repository: SessionRepository = Depends(get_repository),  # noqa: B008 - FastAPI dependency injection
+    user: UserProfile = Depends(get_current_user),  # noqa: B008 - FastAPI dependency injection
 ) -> ApiResponse:
+    if user.role != "patient":
+        raise api_error(403, "FORBIDDEN", "Only patients can create therapy sessions.")
     phrase_id = body.phrase_id.strip()
     if not phrase_id:
         raise api_error(
@@ -131,6 +137,16 @@ async def create_session(
         raise api_error(
             status.HTTP_404_NOT_FOUND, "PHRASE_NOT_FOUND", PHRASE_NOT_FOUND_MESSAGE
         )
+    if phrase.get("patient_id") not in (None, user.user_id):
+        raise api_error(404, "PHRASE_NOT_FOUND", PHRASE_NOT_FOUND_MESSAGE)
+    if phrase.get("patient_id") is None and (
+        phrase.get("calibration_id") is not None
+        or phrase.get("target_low_hz") is not None
+        or phrase.get("target_high_hz") is not None
+    ):
+        raise api_error(404, "PHRASE_NOT_FOUND", PHRASE_NOT_FOUND_MESSAGE)
+    if phrase.get("patient_id") is not None and phrase.get("patient_id") != user.user_id:
+        raise api_error(404, "PHRASE_NOT_FOUND", PHRASE_NOT_FOUND_MESSAGE)
     if not phrase_reference_is_ready(phrase):
         raise api_error(
             status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -155,7 +171,7 @@ async def create_session(
         )
 
     try:
-        created = repository.create_session(phrase_id)
+        created = repository.create_session(phrase_id, patient_id=user.user_id)
     except SessionRepositoryUnavailable as exc:
         raise repository_unavailable(exc) from exc
     except SessionRepositoryError as exc:
@@ -174,6 +190,7 @@ async def create_session(
 async def get_session(
     session_id: str,
     repository: SessionRepository = Depends(get_repository),  # noqa: B008 - FastAPI dependency injection
+    user: UserProfile = Depends(get_current_user),  # noqa: B008 - FastAPI dependency injection
 ) -> ApiResponse:
     # Return shared SessionSummary-compatible shape; response model accepts
     # phase_results + summary fields. Unknown session is safe + structured.
@@ -183,6 +200,8 @@ async def get_session(
             raise api_error(
                 status.HTTP_404_NOT_FOUND, "SESSION_NOT_FOUND", UNKNOWN_SESSION_MESSAGE
             )
+        patient_id = repository.get_session_patient_id(session_id)
+        require_patient_access(user, patient_id)
         session.phase_results = repository.list_attempts(session_id)
     except HTTPException:
         raise
@@ -210,8 +229,12 @@ async def create_attempt(
     recording: UploadFile | None = File(default=None),  # noqa: B008 - FastAPI form upload
     metadata: str | None = Form(default=None),
     repository: SessionRepository = Depends(get_repository),  # noqa: B008 - FastAPI dependency injection
+    user: UserProfile = Depends(get_current_user),  # noqa: B008 - FastAPI dependency injection
 ) -> ApiResponse:
     """Create pending attempt + dispatch async local DSP; return immediately."""
+
+    if user.role != "patient":
+        raise api_error(403, "FORBIDDEN", "Only patients can submit therapy attempts.")
 
     if recording is None:
         raise invalid_metadata("multipart recording file is required.")
@@ -232,6 +255,15 @@ async def create_attempt(
         raise api_error(
             status.HTTP_404_NOT_FOUND, "SESSION_NOT_FOUND", UNKNOWN_SESSION_MESSAGE
         )
+    try:
+        patient_id = repository.get_session_patient_id(session_id)
+        require_patient_access(user, patient_id)
+    except HTTPException:
+        raise
+    except SessionRepositoryUnavailable as exc:
+        raise repository_unavailable(exc) from exc
+    except SessionRepositoryError as exc:
+        raise repository_unavailable(exc) from exc
 
     # Reject a client-side duplicate early; DB UNIQUE remains authoritative for
     # concurrent double-submission. No storage object can overwrite another
@@ -364,6 +396,7 @@ async def create_attempt(
 async def get_attempt(
     attempt_id: str,
     repository: SessionRepository = Depends(get_repository),  # noqa: B008 - FastAPI dependency injection
+    user: UserProfile = Depends(get_current_user),  # noqa: B008 - FastAPI dependency injection
 ) -> ApiResponse:
     try:
         attempt = repository.get_attempt(attempt_id)
@@ -377,6 +410,14 @@ async def get_attempt(
         raise api_error(
             status.HTTP_404_NOT_FOUND, "ATTEMPT_NOT_FOUND", UNKNOWN_ATTEMPT_MESSAGE
         )
+    try:
+        require_patient_access(user, repository.get_session_patient_id(attempt.session_id))
+    except HTTPException:
+        raise
+    except SessionRepositoryUnavailable as exc:
+        raise repository_unavailable(exc) from exc
+    except SessionRepositoryError as exc:
+        raise repository_unavailable(exc) from exc
     return ApiResponse(
         code=status.HTTP_200_OK,
         message="Attempt retrieved successfully.",
@@ -388,8 +429,12 @@ async def get_attempt(
 async def override_attempt(
     attempt_id: str,
     repository: SessionRepository = Depends(get_repository),  # noqa: B008 - FastAPI dependency injection
+    user: UserProfile = Depends(get_current_user),  # noqa: B008 - FastAPI dependency injection
 ) -> ApiResponse:
     """Skip / Override: passed+overridden only; no DSP scores are fabricated."""
+
+    if user.role != "clinician":
+        raise api_error(403, "FORBIDDEN", "Only clinicians can override therapy attempts.")
 
     attempt_lock = lock_for_attempt(attempt_id)
     with attempt_lock:
@@ -405,6 +450,13 @@ async def override_attempt(
             raise api_error(
                 status.HTTP_404_NOT_FOUND, "ATTEMPT_NOT_FOUND", UNKNOWN_ATTEMPT_MESSAGE
             )
+        try:
+            patient_id = repository.get_session_patient_id(current.session_id)
+        except SessionRepositoryUnavailable as exc:
+            raise repository_unavailable(exc) from exc
+        except SessionRepositoryError as exc:
+            raise repository_unavailable(exc) from exc
+        require_patient_access(user, patient_id)
 
         try:
             updated = repository.update_attempt(

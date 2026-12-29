@@ -4,13 +4,17 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
+from fastapi import FastAPI
 
-from backend.app.main import app
+from backend.app.main import app as production_app
+from backend.app.auth import get_current_user
+from backend.app.models.dto import UserProfile
 from backend.app.models import (
     AttemptResult,
     TherapySession,
     aggregate_session_summary,
 )
+from backend.app.routers import attempts as attempts_module
 from backend.app.routers.attempts import set_repository
 from backend.app.services.scoring.scoring import evaluate_phase
 from backend.app.services.session_persistence.session_persistence import (
@@ -197,6 +201,7 @@ def test_session_transitions_concurrent_attempts_do_not_regress_or_corrupt_phase
     repo = InMemorySessionRepository()
     session_row = repo.create_session("p")
     session_id = session_row.id
+    repo.sessions[session_id]["patient_id"] = "11111111-1111-4111-8111-111111111111"
 
     # Simulate concurrent attempts already persisted for separate phases.
     for phase in (3, 4, 5):
@@ -228,9 +233,17 @@ def test_get_session_returns_session_per_phase_summary_unknown_and_failed_shape(
     repo = InMemorySessionRepository()
     session_row = repo.create_session("p")
     session_id = session_row.id
+    repo.sessions[session_id]["patient_id"] = "11111111-1111-4111-8111-111111111111"
     repo.insert_attempt(attempt(session_id, 3, evaluation_status="failed").model_dump())
     set_repository(repo)
-    client = TestClient(app)
+    isolated_app = FastAPI(exception_handlers=production_app.exception_handlers)
+    isolated_app.include_router(attempts_module.router)
+    isolated_app.dependency_overrides[get_current_user] = lambda: UserProfile(
+        user_id="11111111-1111-4111-8111-111111111111",
+        email="patient@example.test",
+        role="patient",
+    )
+    client = TestClient(isolated_app)
 
     response = client.get(f"/api/v1/sessions/{session_id}")
     assert response.status_code == 200

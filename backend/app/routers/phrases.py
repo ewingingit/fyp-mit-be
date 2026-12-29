@@ -37,7 +37,7 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, FastAPI, HTTPException, status
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, status
 from fastapi.responses import Response, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
@@ -50,8 +50,11 @@ from ..core.constants import (
     F_LOW_HZ,
     REFERENCE_OBJECT_PATH_TEMPLATE,
 )
+from ..auth import get_current_user, get_optional_current_user
 from ..db.schemas import Phrase, Syllable, SyllableStress
-from ..models.dto import PhraseCreate, PhrasePreviewCreate
+from ..models.dto import PhraseCreate, PhrasePreviewCreate, UserProfile
+from ..services.patient_access import normalize_uuid, require_patient_access
+from ..services.relationship_service import patient_ids_for_clinician
 from ..services.create_sentence.syllable_stress import SyllableStressService
 from ..services.intoned_synthesis.intoned_synthesis import (
     IntonedPhraseAudio,
@@ -78,7 +81,7 @@ _SYNTHESIS_DEPENDENCY_STATUS: int = 503
 _PHRASE_SELECT_COLUMNS = (
     "id,text,question_prompt,bpm,syllables,syllable_onsets_ms,reference_f0_hz,"
     "reference_audio_path,created_at,calibration_id,target_low_hz,target_high_hz,"
-    "synthesis_engine,soulx_prompt_id"
+    "synthesis_engine,soulx_prompt_id,patient_id"
 )
 
 _SYNTHESIS_ENGINE: str = "soulx"
@@ -498,6 +501,7 @@ def _row_to_phrase(row: dict) -> Phrase:
     calibration_id = row.get("calibration_id")
     return Phrase(
         id=str(row.get("id") or ""),
+        patient_id=str(row.get("patient_id")) if row.get("patient_id") else None,
         text=str(row.get("text") or ""),
         question_prompt=str(row.get("question_prompt") or DEFAULT_QUESTION_PROMPT),
         bpm=int(round(float(row.get("bpm") or _BPM))),
@@ -549,6 +553,7 @@ def _insert_phrase(
     bpm: float = _BPM,
     synthesis_engine: str | None = None,
     soulx_prompt_id: str | None = None,
+    patient_id: str | None = None,
 ) -> dict:
     """Insert a phrase row; JSONB payloads are real arrays, never JSON strings."""
 
@@ -575,6 +580,8 @@ def _insert_phrase(
         payload["synthesis_engine"] = synthesis_engine
     if soulx_prompt_id is not None:
         payload["soulx_prompt_id"] = soulx_prompt_id
+    if patient_id is not None:
+        payload["patient_id"] = patient_id
     client = get_supabase_client()
     response = (
         client.from_("phrases")
@@ -623,6 +630,17 @@ def _get_stored_phrase(phrase_id: str) -> Phrase | None:
     return _row_to_phrase(rows[0]) if rows else None
 
 
+def _is_shared_phrase(phrase: Phrase) -> bool:
+    """Only uncalibrated catalogue content is public during auth rollout."""
+
+    return (
+        phrase.patient_id is None
+        and phrase.calibration_id is None
+        and phrase.target_low_hz is None
+        and phrase.target_high_hz is None
+    )
+
+
 def _cleanup_partial_phrase(phrase_id: str, *, db_row_may_exist: bool) -> None:
     _remove_storage_object(phrase_id)
     if db_row_may_exist:
@@ -635,8 +653,14 @@ def _cleanup_partial_phrase(phrase_id: str, *, db_row_may_exist: bool) -> None:
 
 
 @router.post("/phrases", status_code=status.HTTP_201_CREATED)
-async def create_phrase_endpoint(body: PhraseCreate) -> Phrase:
+async def create_phrase_endpoint(
+    body: PhraseCreate,
+    user: UserProfile = Depends(get_current_user),  # noqa: B008
+) -> Phrase:
     """Create, render, upload, cache, and return one intoned phrase."""
+
+    if user.role != "patient":
+        raise _error(403, "FORBIDDEN", "Only patients can create phrases.")
 
     text = _validate_phrase_text(body.text)
     question_prompt = _validate_question_prompt(body.question_prompt)
@@ -644,6 +668,12 @@ async def create_phrase_endpoint(body: PhraseCreate) -> Phrase:
     object_path = REFERENCE_OBJECT_PATH_TEMPLATE.format(phrase_id=phrase_id)
 
     calibration_id, pitch_targets = _resolve_calibration_inputs(body.calibration_id)
+    if calibration_id is not None:
+        try:
+            calibration = get_calibration_repository().get_calibration(calibration_id)
+        except CalibrationRepositoryUnavailable as exc:
+            raise _error(503, "SUPABASE_UNAVAILABLE", "Supabase persistence is unavailable.") from exc
+        require_patient_access(user, calibration.patient_id if calibration else None)
 
     bpm: float = float(body.bpm) if getattr(body, "bpm", None) is not None else float(_BPM)
     if not math.isfinite(bpm) or bpm <= 0:
@@ -661,6 +691,7 @@ async def create_phrase_endpoint(body: PhraseCreate) -> Phrase:
     reuse_ok = (
         existing is not None
         and existing.reference_audio_path
+        and existing.patient_id == user.user_id
         and existing.text == text
         and existing.question_prompt == question_prompt
         and int(round(float(existing.bpm))) == int(round(bpm))
@@ -747,6 +778,7 @@ async def create_phrase_endpoint(body: PhraseCreate) -> Phrase:
             bpm=bpm,
             synthesis_engine=engine,
             soulx_prompt_id=soulx_prompt_id,
+            patient_id=user.user_id,
         )
         merged = {**inserted, "reference_audio_path": object_path}
         phrase = _row_to_phrase(merged)
@@ -782,7 +814,10 @@ async def create_phrase_endpoint(body: PhraseCreate) -> Phrase:
         }
     },
 )
-async def preview_phrase_endpoint(body: PhrasePreviewCreate) -> Response:
+async def preview_phrase_endpoint(
+    body: PhrasePreviewCreate,
+    user: UserProfile | None = Depends(get_optional_current_user),  # noqa: B008
+) -> Response:
     """Synthesize and return draft phrase audio without any persistence.
 
     No phrase row, Storage upload, therapy session/attempt, score, or History
@@ -791,6 +826,25 @@ async def preview_phrase_endpoint(body: PhrasePreviewCreate) -> Response:
     repeated taps; it disappears with the process and is never persisted.
     """
 
+    if body.calibration_id is not None:
+        if user is not None and user.role != "patient":
+            raise _error(403, "FORBIDDEN", "Only patients can use personal vocal calibrations.")
+        if user is None:
+            raise HTTPException(
+                status_code=401,
+                detail={"code": "UNAUTHORIZED", "message": "A valid bearer token is required."},
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        calibration_id = normalize_uuid(body.calibration_id)
+        if calibration_id is None:
+            raise _error(404, "CALIBRATION_NOT_FOUND", _CALIBRATION_NOT_FOUND_MESSAGE)
+        try:
+            calibration = _resolve_calibration(calibration_id)
+            require_patient_access(user, calibration.patient_id)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise _error(503, "AUTHORIZATION_UNAVAILABLE", "Access control service is unavailable.") from exc
     text, syllable_count = _validate_phrase_text_details(body.text)
     calibration_id, pitch_targets = _resolve_calibration_inputs(body.calibration_id)
 
@@ -861,20 +915,37 @@ async def preview_phrase_endpoint(body: PhrasePreviewCreate) -> Response:
 
 
 @router.get("/phrases")
-async def list_phrases_endpoint() -> list[Phrase]:
+async def list_phrases_endpoint(
+    user: UserProfile | None = Depends(get_optional_current_user),  # noqa: B008
+) -> list[Phrase]:
     client = get_supabase_client()
     response = client.from_("phrases").select(_PHRASE_SELECT_COLUMNS).order("created_at", desc=False).execute()
-    return [_row_to_phrase(row) for row in _as_rows(response.data)]
+    phrases = [_row_to_phrase(row) for row in _as_rows(response.data)]
+    if user is None:
+        return [phrase for phrase in phrases if _is_shared_phrase(phrase)]
+    patient_ids = {user.user_id} if user.role == "patient" else set(patient_ids_for_clinician(user.user_id))
+    return [
+        phrase
+        for phrase in phrases
+        if _is_shared_phrase(phrase) or phrase.patient_id in patient_ids
+    ]
 
 
 @router.get("/phrases/{phrase_id}/reference-audio")
-async def get_reference_audio_endpoint(phrase_id: str) -> StreamingResponse:
+async def get_reference_audio_endpoint(
+    phrase_id: str,
+    user: UserProfile | None = Depends(get_optional_current_user),  # noqa: B008
+) -> StreamingResponse:
     try:
         phrase = _get_stored_phrase(phrase_id)
     except Exception as exc:
         raise _error(500, "STORAGE_AUDIO_UNAVAILABLE", "Generated reference audio could not be retrieved.") from exc
     if phrase is None:
         raise _error(404, "PHRASE_NOT_FOUND", "No therapy phrase exists for the supplied phrase_id.")
+    if not _is_shared_phrase(phrase):
+        if user is None:
+            raise _error(404, "PHRASE_NOT_FOUND", "No therapy phrase exists for the supplied phrase_id.")
+        require_patient_access(user, phrase.patient_id)
     if not phrase.reference_audio_path:
         raise _error(404, "REFERENCE_AUDIO_NOT_READY", "Generated reference audio is not ready for this phrase.")
 

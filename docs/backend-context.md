@@ -7,14 +7,14 @@ description: Backend contract and architecture reference for planning/implementi
 
 Verified against `MITApp-be` at commit `1a9bc49` (2026-12-27), including source, tests, README, and local venv. This is the source of truth when README/code disagree.
 
-> **Frontend target:** Expo Go, SDK 58. The backend is a local FastAPI service (`http://<host>:8000`) with **no authentication**, **no user accounts**, and a **local GPU sidecar** for phrase synthesis. Only FastAPI is called by the frontend; never call Supabase or the SoulX sidecar directly, and never ship `SUPABASE_SERVICE_ROLE_KEY`.
+> **Frontend target:** Expo Go, SDK 58. The backend is a local FastAPI service (`http://<host>:8000`) with Supabase-backed patient/clinician accounts and a **local GPU sidecar** for phrase synthesis. Only FastAPI is called by the frontend; never call Supabase or the SoulX sidecar directly, and never ship `SUPABASE_SERVICE_ROLE_KEY`.
 
 ---
 
 ## 1. Non-negotiable facts (read first)
 
 - Base path: all business endpoints are under `/api/v1`; only `GET /health` is unprefixed. Interactive OpenAPI docs at `/docs`, schema at `/openapi.json`. FastAPI app title `MIT Prototype API`, app version `2.0.0`.
-- **No auth/login/users.** Every endpoint is anonymous. No `Authorization` header is required. Patient/user association, history, and "who owns this session" do not exist in the backend — persist IDs on the client if needed.
+- **Supabase authentication and Stage 2 patient access controls are implemented in the API.** Signup/login/refresh/logout/me are under `/api/v1/auth`. Patient data is tied to the verified profile UUID; attempts inherit ownership from sessions. Patients approve/reject/revoke clinician access requests, and clinicians can access only approved patients' data. `GET /api/v1/patients` lists only approved patients for clinicians. Legacy sessions/calibrations without `patient_id` remain inaccessible (404) until a separately reviewed, identity-verified backfill; ownership is never inferred from client IDs.
 - **Mixed success response shapes** (important for the API client):
   - `GET /health` → envelope `{code, message, data}`.
   - `POST /api/v1/phrases`, `GET /api/v1/phrases` → **raw `Phrase` / `Phrase[]`** (no envelope).
@@ -27,7 +27,7 @@ Verified against `MITApp-be` at commit `1a9bc49` (2026-12-27), including source,
 - **Attempt scoring is asynchronous**: `POST /sessions/{id}/attempts` returns `201` with `evaluation_status: "pending"`. Poll `GET /attempts/{id}` until `completed` or `failed`. Then re-fetch the session for updated `current_phase`/scores/summary.
 - **No list/history endpoints for sessions.** There is no `GET /sessions`, no update/delete phrase, no get-phrase-by-id, no list-attempts. Keep session/attempt/phrase IDs in client storage (AsyncStorage/SQLite/file).
 - Reference audio is **16 kHz mono 16-bit PCM WAV**, accessed only through `GET /phrases/{id}/reference-audio` (`reference_audio_path` is a private bucket path, not a URL). Response has no Range support — prefer downloading the WAV to a local file/blob for playback rather than relying on streaming/seeking.
-- CORS defaults allow only `http://localhost:8081`, `http://127.0.0.1:8081`, `http://localhost:19006`, `http://127.0.0.1:19006`; methods `GET, POST, OPTIONS`; headers `Content-Type, Authorization`; credentials disabled. CORS matters for Expo Web; native Expo Go `fetch` is not CORS-restricted.
+- CORS defaults allow only `http://localhost:8081`, `http://127.0.0.1:8081`, `http://localhost:19006`, `http://127.0.0.1:19006`; methods `GET, POST, DELETE, OPTIONS`; headers `Content-Type, Authorization`; credentials disabled. CORS matters for Expo Web; native Expo Go `fetch` is not CORS-restricted.
 - For a physical device, the backend must listen on the LAN (`uvicorn app.main:app --host 0.0.0.0 --port 8000`); the README's default `--port 8000` command binds `127.0.0.1` and is unreachable from a phone. Use `http://<PC-LAN-IP>:8000` (Android emulator: `http://10.0.2.2:8000`; iOS simulator: `http://127.0.0.1:8000`).
 
 ---
@@ -97,7 +97,10 @@ SoulX sidecar (separate Python 3.10 + CUDA env; never merge into backend venv):
 - Needs ~12 GB VRAM; model loads ~1–2 min at startup; returns 24 kHz mono PCM16 WAV.
 
 Backend env (`backend/.env` or real env; defaults in parentheses):
-- `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` (required for live DB/storage; server-only)
+- `SUPABASE_URL`, `SUPABASE_ANON_KEY` (required for Auth; backend only)
+- `SUPABASE_SERVICE_ROLE_KEY` (required for live DB/storage and profile/admin operations; server-only)
+- `APP_ENVIRONMENT` (`development`; set `production` in production)
+- `MIT_DEMO_PASSWORD` (optional local-only disposable password for `seed_demo_accounts`; never commit)
 - `SOULX_ENDPOINT` (`http://127.0.0.1:8010`)
 - `SOULX_PROMPT_ID` (`auto`, or `clinician_low` / `clinician_mid` / `clinician_high`)
 - `SOULX_CONTROL` (`melody` default; `score` A/B only)
@@ -138,7 +141,7 @@ Raw (non-enveloped) successes:
 - `message` begins with `"<SEMANTIC_CODE>: "` for domain errors; parse with `message.split(':', 1)`.
 - FastAPI body/query validation failures: HTTP 422, `message` starts `"VALIDATION_ERROR: "` followed by `loc: msg; ...`.
 - Unhandled exception: HTTP 500, `message: "INTERNAL_ERROR: Internal server error."`.
-- Success bodies still use HTTP 200/201; no `204` endpoints; no query parameters on any endpoint.
+- Success bodies use HTTP 200/201/202; no `204` endpoints. Signup uses 202 to avoid email enumeration.
 
 ### 4.3 Common status codes
 
@@ -152,6 +155,17 @@ Raw (non-enveloped) successes:
 | 503 | `SYNTHESIS_UNAVAILABLE`, `SUPABASE_UNAVAILABLE`, `FFMPEG_UNAVAILABLE` |
 
 All timestamps are ISO-8601 UTC strings from Python `datetime.now(UTC).isoformat()` (e.g. `2026-12-27T10:15:00.123456+00:00`). All IDs are UUID strings generated server-side.
+
+### 4.4 Authentication and patient access
+
+- `POST /api/v1/auth/signup` accepts `{email,password,role}` (`role` is `patient | clinician`, password 12–128 characters). It returns `202` with a generic `{accepted:true}` result to avoid exposing whether an email exists. Confirm email if enabled, then login.
+- `POST /api/v1/auth/login` accepts `{email,password}`. Success envelope data contains `authenticated`, `access_token`, `refresh_token`, `token_type`, `expires_in`, `expires_at`, and `profile` (`user_id`, Auth-authoritative `email`, `role`, timestamps).
+- `POST /api/v1/auth/refresh` accepts `{refresh_token}` and returns the rotated credentials and profile.
+- `POST /api/v1/auth/logout` requires `Authorization: Bearer <access_token>` and revokes the caller's refresh session when supported. Supabase access JWT remains valid until expiry; client must always delete both local tokens after logout.
+- `GET /api/v1/auth/me` requires a verified bearer token. FastAPI verifies it through Supabase Auth user lookup, then resolves role from `user_profiles`; never trust client-supplied role/IDs.
+- Persist tokens only in platform secure storage (e.g. Expo SecureStore where available); attach access token as `Authorization: Bearer`. On 401, attempt refresh once, replace both tokens, then retry the original request only when safe; otherwise return to login. Do not log tokens.
+- Demo seed command: set local-only `MIT_DEMO_PASSWORD` (12–128 character disposable password), then run `python -m backend.app.scripts.seed_demo_accounts` from repository root. The command refuses `APP_ENVIRONMENT=production`.
+- `GET /health`, shared phrase list/reference audio, and transient preview without a calibration ID remain public. Calibration-dependent preview requires the owning patient. Persistent patient-data reads/writes require an owner or approved clinician relationship. Clinician overrides additionally require an approved relationship.
 
 ---
 
@@ -591,9 +605,9 @@ Phase feature rules:
 7. Async evaluation uses in-process `BackgroundTasks`; no push/websocket/SSE. Poll only. Stuck pending/processing after server restart can't self-heal; allow override or resubmit as a new attempt number.
 8. Reference audio endpoint does not support HTTP Range; download fully or use local file for audio player.
 9. Phrase synthesis and calibration are CPU/GPU-heavy synchronous requests; design loading states and long timeouts; sidecar single-flight means concurrent phrase creations may block or receive 503.
-10. No user/patient identity or auth: do not expect per-user filtering or session ownership; treat all data as global prototype data.
+10. Stage 2 migration `20261229010000_patient_ownership_and_relationships.sql` adds nullable ownership for backward-compatible schema rollout. Existing sessions and vocal calibrations are not automatically assigned and remain inaccessible (`404`) until an identity-verified backfill is performed. Calibrated/patient-owned phrases are filtered by ownership; only uncalibrated ownerless shared phrases remain public.
 11. Backend test command and unit-test router error shape (`detail`) differ from production main app envelope; code against `main.py` handler/real `app` tests.
-12. Local checkout references `supabase/migrations/...` but migrations are not included here; schema facts above come from code/README only.
+12. Auth and Stage 2 migrations are SQL-only in `backend/app/db/supabase/migrations/`; they are not auto-applied. Validate them against disposable local Supabase before deployment. No live Supabase project has been modified by this implementation.
 
 ---
 

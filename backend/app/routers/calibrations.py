@@ -29,7 +29,10 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, s
 from starlette.concurrency import run_in_threadpool
 
 from ..core.constants import API_V1_PREFIX, calibration_object_path
+from ..auth import get_current_user
 from ..models import ApiResponse
+from ..models.dto import UserProfile
+from ..services.patient_access import require_patient_access
 from ..services.attempt_service.attempt_service import (
     api_error,
     invalid_audio,
@@ -171,7 +174,14 @@ async def create_calibration(
     recording: UploadFile | None = File(default=None),  # noqa: B008 - FastAPI form upload
     metadata: str | None = Form(default=None),
     repository: CalibrationRepository = Depends(get_repository),  # noqa: B008 - FastAPI DI
+    user: UserProfile = Depends(get_current_user),  # noqa: B008 - FastAPI DI
 ) -> ApiResponse:
+    if user.role != "patient":
+        raise api_error(
+            status.HTTP_403_FORBIDDEN,
+            "FORBIDDEN",
+            "Only patients can create vocal calibrations.",
+        )
     if recording is None:
         raise invalid_metadata("multipart recording file is required.")
     vowel = _parse_calibration_metadata(metadata)
@@ -233,6 +243,7 @@ async def create_calibration(
 
     payload = {
         "id": calibration_id,
+        "patient_id": user.user_id,
         "vowel": vowel,
         "f0_hz": result.f0_hz,
         "low_hz": result.low_hz,
@@ -266,6 +277,7 @@ async def create_calibration(
 async def get_calibration(
     calibration_id: str,
     repository: CalibrationRepository = Depends(get_repository),  # noqa: B008 - FastAPI DI
+    user: UserProfile = Depends(get_current_user),  # noqa: B008 - FastAPI DI
 ) -> ApiResponse:
     _validate_uuid(calibration_id)
     try:
@@ -284,6 +296,7 @@ async def get_calibration(
         ) from exc
     if calibration is None:
         raise _calibration_not_found()
+    require_patient_access(user, calibration.patient_id)
     return ApiResponse(
         code=status.HTTP_200_OK,
         message="Calibration retrieved successfully.",

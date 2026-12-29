@@ -47,10 +47,11 @@ PHRASE_TABLE: Final[str] = "phrases"
 
 PHRASE_SELECT_COLUMNS: Final[str] = (
     "id,text,question_prompt,bpm,syllables,syllable_onsets_ms,"
-    "reference_audio_path,reference_f0_hz,created_at"
+    "reference_audio_path,reference_f0_hz,created_at,patient_id,calibration_id,"
+    "target_low_hz,target_high_hz"
 )
 SESSION_SELECT_COLUMNS: Final[str] = (
-    "id,phrase_id,current_phase,status,final_pronunciation_score,"
+    "id,phrase_id,patient_id,current_phase,status,final_pronunciation_score,"
     "final_prosody_score,final_pitch_score,next_steps_comment,started_at,"
     "completed_at"
 )
@@ -90,8 +91,9 @@ class SessionRepository(Protocol):
     def get_phrase_reference(self, phrase_id: str) -> Mapping[str, Any] | None: ...
     def download_reference_audio(self, object_path: str) -> bytes: ...
     def reference_audio_exists(self, object_path: str) -> bool: ...
-    def create_session(self, phrase_id: str) -> TherapySession: ...
+    def create_session(self, phrase_id: str, patient_id: str | None = None) -> TherapySession: ...
     def get_session(self, session_id: str) -> TherapySession | None: ...
+    def get_session_patient_id(self, session_id: str) -> str | None: ...
     def list_attempts(self, session_id: str) -> list[AttemptResult]: ...
     def get_attempt(self, attempt_id: str) -> AttemptResult | None: ...
     def insert_attempt(self, payload: Mapping[str, Any]) -> AttemptResult: ...
@@ -154,6 +156,7 @@ def session_from_row(
     return TherapySession(
         id=str(row.get("id") or ""),
         phrase_id=str(row.get("phrase_id") or ""),
+        patient_id=_optional_str(row.get("patient_id")),
         current_phase=current_phase,  # type: ignore[arg-type]
         status=status,
         final_pronunciation_score=_optional_score(row.get("final_pronunciation_score")),
@@ -352,11 +355,12 @@ class SupabaseSessionRepository:
                 "Supabase storage is unavailable."
             ) from exc
 
-    def create_session(self, phrase_id: str) -> TherapySession:
+    def create_session(self, phrase_id: str, patient_id: str | None = None) -> TherapySession:
         now = datetime.now(UTC).isoformat()
         payload = {
             "id": str(uuid4()),
             "phrase_id": phrase_id,
+            "patient_id": patient_id,
             "current_phase": 1,
             "status": "in_progress",
             "final_pronunciation_score": None,
@@ -383,6 +387,21 @@ class SupabaseSessionRepository:
         if row is None:
             raise SessionRepositoryUnavailable("Supabase returned no created session.")
         return session_from_row(row, phase_results=[])
+
+    def get_session_patient_id(self, session_id: str) -> str | None:
+        try:
+            response = (
+                self.client.from_(SESSION_TABLE)
+                .select("patient_id")
+                .eq("id", session_id)
+                .maybe_single()
+                .execute()
+            )
+            data = response.data if response else None
+        except Exception as exc:
+            raise SessionRepositoryUnavailable("Supabase persistence is unavailable.") from exc
+        row = _single_row(data)
+        return str(row["patient_id"]) if row and row.get("patient_id") else None
 
     def get_session(self, session_id: str) -> TherapySession | None:
         try:
@@ -582,11 +601,12 @@ class InMemorySessionRepository:
     def reference_audio_exists(self, object_path: str) -> bool:
         return bool(object_path) and object_path in self.reference_audio
 
-    def create_session(self, phrase_id: str) -> TherapySession:
+    def create_session(self, phrase_id: str, patient_id: str | None = None) -> TherapySession:
         session_id = str(uuid4())
         row = {
             "id": session_id,
             "phrase_id": phrase_id,
+            "patient_id": patient_id,
             "current_phase": 1,
             "status": "in_progress",
             "final_pronunciation_score": None,
@@ -598,6 +618,11 @@ class InMemorySessionRepository:
         }
         self.sessions[session_id] = row
         return session_from_row(row, phase_results=[])
+
+    def get_session_patient_id(self, session_id: str) -> str | None:
+        row = self.sessions.get(session_id)
+        owner = row.get("patient_id") if row is not None else None
+        return str(owner) if owner else None
 
     def get_session(self, session_id: str) -> TherapySession | None:
         row = self.sessions.get(session_id)
