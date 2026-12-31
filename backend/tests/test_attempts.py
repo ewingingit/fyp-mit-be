@@ -425,7 +425,7 @@ def test_patient_cannot_read_another_patients_session_or_attempt(
     assert attempt_response.status_code == 404
 
 
-def test_patient_cannot_override_attempt(
+def test_patient_can_override_own_attempt(
     client_and_repo: tuple[TestClient, InMemorySessionRepository],
 ) -> None:
     client, repo = client_and_repo
@@ -447,7 +447,42 @@ def test_patient_cannot_override_attempt(
         "created_at": "2026-12-09T00:00:00Z",
     }
     response = client.post(f"/api/v1/attempts/{attempt_id}/override")
-    assert response.status_code == 403
+    assert response.status_code == 200, response.text
+    body = response.json()["data"]
+    assert body["passed"] is True
+    assert body["overridden"] is True
+    assert repo.attempts[attempt_id]["overridden"] is True
+    assert repo.sessions[session_id]["current_phase"] == 4
+
+
+def test_patient_cannot_override_another_patients_attempt(
+    client_and_repo: tuple[TestClient, InMemorySessionRepository],
+) -> None:
+    client, repo = client_and_repo
+    session_id = create_session(client, repo)
+    attempt_id = str(uuid4())
+    repo.attempts[attempt_id] = {
+        "id": attempt_id,
+        "session_id": session_id,
+        "phase_number": 3,
+        "attempt_number": 1,
+        "recording_path": None,
+        "tap_timestamps_ms": [],
+        "evaluation_status": "failed",
+        "pronunciation_score": None,
+        "prosody_score": None,
+        "pitch_score": None,
+        "passed": False,
+        "overridden": False,
+        "created_at": "2026-12-09T00:00:00Z",
+    }
+    client.app.dependency_overrides[get_current_user] = lambda: UserProfile(
+        user_id="33333333-3333-4333-8333-333333333333",
+        email="other-patient@example.test",
+        role="patient",
+    )
+    response = client.post(f"/api/v1/attempts/{attempt_id}/override")
+    assert response.status_code == 404
     assert repo.attempts[attempt_id]["overridden"] is False
 
 

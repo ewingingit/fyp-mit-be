@@ -431,10 +431,11 @@ async def override_attempt(
     repository: SessionRepository = Depends(get_repository),  # noqa: B008 - FastAPI dependency injection
     user: UserProfile = Depends(get_current_user),  # noqa: B008 - FastAPI dependency injection
 ) -> ApiResponse:
-    """Skip / Override: passed+overridden only; no DSP scores are fabricated."""
+    """Skip / Override: passed+overridden only; no DSP scores are fabricated.
 
-    if user.role != "clinician":
-        raise api_error(403, "FORBIDDEN", "Only clinicians can override therapy attempts.")
+    Patients may skip their own attempts; clinicians may override attempts for
+    patients they have an approved relationship with.
+    """
 
     attempt_lock = lock_for_attempt(attempt_id)
     with attempt_lock:
@@ -456,7 +457,10 @@ async def override_attempt(
             raise repository_unavailable(exc) from exc
         except SessionRepositoryError as exc:
             raise repository_unavailable(exc) from exc
-        require_patient_access(user, patient_id)
+        if not patient_id:
+            raise api_error(404, "ATTEMPT_NOT_FOUND", UNKNOWN_ATTEMPT_MESSAGE)
+        if user.user_id != patient_id:
+            require_patient_access(user, patient_id)
 
         try:
             updated = repository.update_attempt(
