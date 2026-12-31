@@ -75,6 +75,16 @@ _MIN_CORE_F0_COVERAGE: float = 0.70
 _MIN_VOICED_COVERAGE: float = 0.20
 _VERIFY_CORE_TRIM_SECONDS: float = 0.08
 
+_RENDER_RETRY_SEED_OFFSETS: tuple[int, ...] = (0, 4, 8)
+"""Deterministic seed offsets tried in order on F0 verification failure.
+
+The canonical seed (offset 0) is always attempted first.  SoulX-Singer can
+occasionally produce an octave-low/subharmonic syllable for a particular
+seed/prompt combination (e.g. "I want water" at 55 BPM with clinician_mid), so
+two alternate deterministic seeds are retried before the render is rejected.
+"""
+_SEED_MODULUS: int = 2**31
+
 PITCH_FLOOR_HZ: float = 60.0
 PITCH_CEILING_HZ: float = 500.0
 SILENCE_ABSOLUTE_FLOOR: float = 1e-4
@@ -89,6 +99,10 @@ class SynthesisError(RuntimeError):
 
 class SynthesisDependencyError(SynthesisError):
     """Raised when a required synthesis dependency (SoulX engine, score, or verifier) is missing."""
+
+
+class SynthesisF0VerificationError(SynthesisError):
+    """Rendered output failed the F0 pitch-accuracy gate (may be stochastic)."""
 
 
 @dataclass
@@ -263,33 +277,21 @@ def _resolve_soulx_prompt_id(targets: PitchTargets) -> str:
     return str(resolved) if resolved else "auto"
 
 
-def _render_soulx_samples(
-    normalized_text: str,
-    plan: SyllablePlan,
-    targets: PitchTargets,
+def _render_and_verify_attempt(
+    *,
+    active_renderer: IntonedRenderer,
+    metadata: dict,
+    prompt_id: str,
+    control: str,
+    seed: int,
+    cfg: float,
     syllable_count: int,
     onsets: list[float],
     f0_values: list[float],
-    *,
+    targets: PitchTargets,
     bpm: float,
-    renderer: IntonedRenderer | None,
-) -> tuple[np.ndarray, str]:
-    """Render one phrase via the SoulX engine and pass it through the shared gate.
-
-    The score metadata is built from the plan, the sidecar renders a 24 kHz WAV,
-    and the result is resampled to the 16 kHz contract, trimmed/padded to exactly
-    N beats, and loudness-normalized before ``verify_rendered_phrase``.
-    """
-
-    active_renderer = renderer or get_intoned_renderer()
-    prompt_id = _resolve_soulx_prompt_id(targets)
-    seed = derive_deterministic_seed(normalized_text, bpm, targets)
-    metadata = build_soulx_metadata(plan, targets, bpm)
-    control = os.environ.get("SOULX_CONTROL", "melody") or "melody"
-    try:
-        cfg = float(os.environ.get("SOULX_CFG", "2.5") or "2.5")
-    except ValueError:
-        cfg = 2.5
+) -> np.ndarray:
+    """Render one attempt with ``seed`` and run the full post-process + gate."""
 
     try:
         samples24k = active_renderer.render(
@@ -316,7 +318,82 @@ def _render_soulx_samples(
         pitch_targets=targets,
         bpm=bpm,
     )
-    return samples, prompt_id
+    return samples
+
+
+def _render_soulx_samples(
+    normalized_text: str,
+    plan: SyllablePlan,
+    targets: PitchTargets,
+    syllable_count: int,
+    onsets: list[float],
+    f0_values: list[float],
+    *,
+    bpm: float,
+    renderer: IntonedRenderer | None,
+) -> tuple[np.ndarray, str]:
+    """Render one phrase via the SoulX engine and pass it through the shared gate.
+
+    The score metadata is built from the plan, the sidecar renders a 24 kHz WAV,
+    and the result is resampled to the 16 kHz contract, trimmed/padded to exactly
+    N beats, and loudness-normalized before ``verify_rendered_phrase``.
+
+    A stochastic F0 verification failure (e.g. one octave-low syllable) retries
+    once per alternate deterministic seed before failing; the first successful
+    render is returned and the prompt id stays unchanged.
+    """
+
+    active_renderer = renderer or get_intoned_renderer()
+    prompt_id = _resolve_soulx_prompt_id(targets)
+    base_seed = derive_deterministic_seed(normalized_text, bpm, targets)
+    metadata = build_soulx_metadata(plan, targets, bpm)
+    control = os.environ.get("SOULX_CONTROL", "melody") or "melody"
+    try:
+        cfg = float(os.environ.get("SOULX_CFG", "2.5") or "2.5")
+    except ValueError:
+        cfg = 2.5
+
+    last_attempt = len(_RENDER_RETRY_SEED_OFFSETS) - 1
+    for attempt, offset in enumerate(_RENDER_RETRY_SEED_OFFSETS):
+        seed = (base_seed + offset) % _SEED_MODULUS
+        try:
+            samples = _render_and_verify_attempt(
+                active_renderer=active_renderer,
+                metadata=metadata,
+                prompt_id=prompt_id,
+                control=control,
+                seed=seed,
+                cfg=cfg,
+                syllable_count=syllable_count,
+                onsets=onsets,
+                f0_values=f0_values,
+                targets=targets,
+                bpm=bpm,
+            )
+        except SynthesisF0VerificationError as exc:
+            if attempt == last_attempt:
+                raise
+            logger.warning(
+                "soulx render attempt %d/%d failed F0 verification "
+                "(prompt=%s seed=%d): %s; retrying with next deterministic seed",
+                attempt + 1,
+                last_attempt + 1,
+                prompt_id,
+                seed,
+                exc,
+            )
+            continue
+        if attempt > 0:
+            logger.info(
+                "soulx render passed on retry attempt %d/%d (prompt=%s seed=%d)",
+                attempt + 1,
+                last_attempt + 1,
+                prompt_id,
+                seed,
+            )
+        return samples, prompt_id
+
+    raise SynthesisError("Intoned synthesis failed after all render attempts.")  # pragma: no cover
 
 
 def fit_exact_beats(
@@ -519,18 +596,18 @@ def verify_rendered_phrase(
         slot_end = min(rendered.size, round(end_seconds * sample_rate))
         slot = rendered[slot_start:slot_end]
         if slot.size == 0 or float(np.max(np.abs(slot))) <= SILENCE_ABSOLUTE_FLOOR:
-            raise SynthesisError(f"Rendered syllable {index} slot contains no speech.")
+            raise SynthesisF0VerificationError(f"Rendered syllable {index} slot contains no speech.")
 
         frames = _f0_frames_in_window(sound, start_seconds, end_seconds)
         f0_values = [value for _, value in frames]
         if not f0_values:
-            raise SynthesisError(f"Rendered syllable {index} has no measurable voiced F0.")
+            raise SynthesisF0VerificationError(f"Rendered syllable {index} has no measurable voiced F0.")
         # Voiced coverage: frames are ~10 ms apart; require a legato-like
         # minimum so choppy/short renders are flagged.
         expected_frames = max(1.0, beat_seconds / 0.01)
         voiced_coverage = len(f0_values) / expected_frames
         if voiced_coverage < _MIN_VOICED_COVERAGE:
-            raise SynthesisError(
+            raise SynthesisF0VerificationError(
                 f"Rendered syllable {index} voiced coverage {voiced_coverage:.2f} "
                 f"below legato minimum {_MIN_VOICED_COVERAGE:.2f}."
             )
@@ -552,7 +629,7 @@ def verify_rendered_phrase(
         sorted_core = sorted(core_values)
         median_hz = sorted_core[len(sorted_core) // 2]
         if abs(_cents_difference(median_hz, target)) > _F0_MEDIAN_TOLERANCE_CENTS:
-            raise SynthesisError(
+            raise SynthesisF0VerificationError(
                 f"Intoned F0 verification failed for syllable {index}: median {median_hz} Hz, "
                 f"expected {target} Hz (>{_F0_MEDIAN_TOLERANCE_CENTS} cents off)."
             )
@@ -560,7 +637,7 @@ def verify_rendered_phrase(
             1 for v in core_values if abs(_cents_difference(v, target)) <= f0_tolerance_cents
         )
         if near / len(core_values) < _MIN_CORE_F0_COVERAGE:
-            raise SynthesisError(
+            raise SynthesisF0VerificationError(
                 f"Intoned F0 verification failed for syllable {index}: only "
                 f"{near}/{len(core_values)} core frames within {f0_tolerance_cents} cents of {target} Hz."
             )

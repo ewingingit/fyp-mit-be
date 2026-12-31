@@ -29,12 +29,15 @@ from backend.app.services.create_sentence.syllable_stress import (
 from backend.app.services.intoned_synthesis import intoned_synthesis
 from backend.app.services.intoned_synthesis.intoned_synthesis import (
     IntonedSynthesisService,
+    SynthesisDependencyError,
     SynthesisError,
     verify_rendered_phrase,
 )
 from backend.app.services.soulx_singer.renderer import (
     FakeSoulXRenderer,
+    SoulXDependencyError,
     SoulXRenderError,
+    derive_deterministic_seed,
 )
 from backend.app.services.vocal_calibration.comfortable_pitch import PitchTargets
 
@@ -154,6 +157,81 @@ def test_soulx_render_error_surfaces_as_synthesis_error() -> None:
     with pytest.raises(SynthesisError) as excinfo:
         service.synthesize("Sleepy", PHRASE_ID)
     assert type(excinfo.value) is SynthesisError
+
+
+class _HalfPitchOnSeedRenderer:
+    """FakeSoulXRenderer that emits octave-low audio for one selected seed.
+
+    ``failing_seed=None`` makes every attempt fail verification, exercising the
+    bounded retry limit.
+    """
+
+    def __init__(self, failing_seed: int | None) -> None:
+        self.failing_seed = failing_seed
+        self.seeds: list[int] = []
+
+    def render(self, metadata, *, prompt_id, control, seed, cfg):
+        self.seeds.append(seed)
+        rendered_metadata = metadata
+        if self.failing_seed is None or seed == self.failing_seed:
+            rendered_metadata = dict(metadata)
+            rendered_metadata["f0"] = " ".join(
+                f"{float(token) / 2.0:.1f}" if float(token) > 0 else "0.0"
+                for token in str(metadata["f0"]).split()
+            )
+        return FakeSoulXRenderer().render(
+            rendered_metadata, prompt_id=prompt_id, control=control, seed=seed, cfg=cfg
+        )
+
+
+def test_f0_verification_failure_retries_with_next_deterministic_seed() -> None:
+    targets = PitchTargets(low_hz=F_LOW_HZ, high_hz=F_HIGH_HZ)
+    base_seed = derive_deterministic_seed("I want water", float(BPM), targets)
+    renderer = _HalfPitchOnSeedRenderer(failing_seed=base_seed)
+    service = IntonedSynthesisService(
+        stress_service=SyllableStressService(backend=HeuristicSyllabificationBackend()),
+        renderer=renderer,
+    )
+
+    audio = service.synthesize("I want water", PHRASE_ID)
+
+    assert renderer.seeds == [base_seed, (base_seed + 4) % (2**31)]
+    assert audio.wav_bytes[:4] == b"RIFF"
+    assert len(audio.plan.syllables) == 4
+
+
+def test_f0_verification_retry_is_bounded_to_three_attempts() -> None:
+    renderer = _HalfPitchOnSeedRenderer(failing_seed=None)
+    service = IntonedSynthesisService(
+        stress_service=SyllableStressService(backend=HeuristicSyllabificationBackend()),
+        renderer=renderer,
+    )
+
+    with pytest.raises(SynthesisError):
+        service.synthesize("I want water", PHRASE_ID)
+
+    assert len(renderer.seeds) == 3
+
+
+def test_soulx_dependency_error_is_not_retried() -> None:
+    class DownRenderer:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def render(self, metadata, *, prompt_id, control, seed, cfg):
+            self.calls += 1
+            raise SoulXDependencyError("SoulX sidecar unreachable or timed out")
+
+    renderer = DownRenderer()
+    service = IntonedSynthesisService(
+        stress_service=SyllableStressService(backend=HeuristicSyllabificationBackend()),
+        renderer=renderer,
+    )
+
+    with pytest.raises(SynthesisDependencyError):
+        service.synthesize("Sleepy", PHRASE_ID)
+
+    assert renderer.calls == 1
 
 
 def test_metadata_jsonb_arrays_are_valid_json_and_unicode_syllables_are_preserved() -> None:

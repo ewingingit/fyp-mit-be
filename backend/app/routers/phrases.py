@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import threading
@@ -70,6 +71,7 @@ from ..supabase_client import get_supabase_client
 from .calibrations import get_repository as get_calibration_repository
 
 router = APIRouter(prefix=API_V1_PREFIX)
+logger = logging.getLogger(__name__)
 
 _MAX_PHRASE_LENGTH: int = 200
 _MAX_QUESTION_PROMPT_LENGTH: int = 500
@@ -367,18 +369,29 @@ async def _synthesize_phrase_audio(
 
         return await run_in_threadpool(_run_synthesis)
     except SynthesisDependencyError as exc:
+        logger.warning(
+            "Intoned synthesis dependency unavailable for phrase_id=%s: %s",
+            phrase_id,
+            exc,
+        )
         raise _error(
             _SYNTHESIS_DEPENDENCY_STATUS,
             "SYNTHESIS_UNAVAILABLE",
             "Local TTS, Praat, alignment, or another synthesis dependency is unavailable.",
         ) from exc
     except SynthesisError as exc:
+        logger.error(
+            "Intoned synthesis failed for phrase_id=%s: %s",
+            phrase_id,
+            exc,
+        )
         raise _error(
             _SYNTHESIS_ERROR_STATUS,
             "SYNTHESIS_FAILED",
             "Intoned audio synthesis failed; no phrase was marked ready.",
         ) from exc
     except Exception as exc:
+        logger.exception("Unexpected intoned synthesis failure for phrase_id=%s", phrase_id)
         raise _error(
             _SYNTHESIS_ERROR_STATUS,
             "SYNTHESIS_FAILED",
