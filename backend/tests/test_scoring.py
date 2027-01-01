@@ -172,5 +172,6 @@ def test_score_clamp_and_percentage_not_fractions() -> None:
     assert clamp_score(50) == 50
     assert clamp_score(100) == 100
     assert clamp_score(150) == 100
-    with pytest.raises(ValueError):
-        clamp_score(float("nan"))
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            clamp_score(bad)

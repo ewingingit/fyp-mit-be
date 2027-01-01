@@ -2,8 +2,9 @@
 
 * ``librosa.pyin`` F0 extraction, fmin=60 Hz, fmax=500 Hz.
 * 16 kHz mono input; 25 ms frames; 10 ms hop; ``frame_length=1024`` samples
-  (sufficient low-frequency resolution at fmin=60 Hz); voiced frames retain
-  values, unvoiced/NaN frames are removed rather than counted as pitch errors.
+  (sufficient low-frequency resolution at fmin=60 Hz); unvoiced/NaN frames are
+  removed during F0 extraction, and a syllable with no voiced user F0 counts
+  as maximum pitch error.
 * Voiced F0 in Hz is converted to semitones relative to explicit F_LOW_HZ
   (130.8 Hz): ``semitones = 12 * log2(f0_hz / F_LOW_HZ)``.
 * Target F_LOW_HZ maps to semitone target 0; F_HIGH_HZ (+3 semitones in this
@@ -339,14 +340,14 @@ def evaluate_pitch_phases_3_4(
             user_f0_frames, user_start_ms, user_end_ms
         )
         if user_hz_values.size == 0:
-            # DTW may map a reference syllable to silence/missed content. Do
-            # not invent user F0. Skip only for pitch aggregation; pronunciation
-            # + prosody retain the missed-syllable penalty. If *no* syllables
-            # have voiced F0 above, evaluation has already failed.
+            # Missing/silent syllables count as maximum pitch error; the
+            # overall user_voiced_count guard above still rejects total silence.
+            per_syllable_errors.append(PITCH_SEMITONE_ERROR_CEILING)
             continue
         user_semitones = hz_to_semitones(user_hz_values, PITCH_REFERENCE_HZ)
         user_semitones = user_semitones[np.isfinite(user_semitones)]
         if user_semitones.size == 0:
+            per_syllable_errors.append(PITCH_SEMITONE_ERROR_CEILING)
             continue
         if octave_folding:
             # Apply only when explicitly enabled. Reference F0 is per phrase:

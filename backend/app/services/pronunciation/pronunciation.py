@@ -2,15 +2,17 @@
 
 Pure local DSP; no STT, speaker transcription, cloud pronunciation service, or
 clinical claim.  The output is a *prototype provisional* monotonic calibration
-of normalized mean syllable-window Euclidean MFCC/delta frame cost.  It has not
-been calibrated on real multi-speaker test recordings in this task.
+of normalized mean syllable-window Euclidean MFCC/delta frame cost plus a
+near-collapsed syllable coverage penalty.  It has not been calibrated on real
+multi-speaker test recordings in this task.
 
 Audio features: 13 MFCC coefficients + 13 first-order deltas; 16 kHz mono;
 25 ms windows; 10 ms hop; chronological frames.  Full reference/user silence
 and inter-syllable frames remain in DTW for gap compensation, but scoring uses
 only reference-active syllable frames; user frames are not required to be
-silent/non-silent for pronunciation because a missed syllable must retain its
-reference penalty.  Frames outside reference syllable windows are excluded.
+silent/non-silent for pronunciation because a missed or collapsed syllable
+must retain its reference and coverage penalty.  Frames outside reference
+syllable windows are excluded.
 """
 
 from __future__ import annotations
@@ -22,6 +24,7 @@ from typing import Final
 import librosa
 import numpy as np
 
+from ...core.constants import T_BEAT_MS
 from ..dtw_alignment.dtw_alignment import DtwResult, WarpingPath, run_dtw
 
 SAMPLE_RATE_HZ: Final[int] = 16_000
@@ -35,11 +38,14 @@ CENTER_FRAMES: Final[bool] = True
 DTW_METRIC: Final[str] = "euclidean"
 
 # Provisional calibration, NOT clinical validation.  Score is 100 at mean
-# normalized per-syllable DTW frame cost 0 and linearly reaches 0 at this
-# ceiling; outputs are clamped.  Calibration against real multi-speaker test
-# recordings is explicitly still required before production thresholds.
-PRONUNCIATION_DISTANCE_CEILING: Final[float] = 25.0
-PRONUNCIATION_CALIBRATION_VERSION: Final[str] = "provisional-linear-v1"
+# normalized per-syllable DTW frame cost plus coverage penalty of 0 and
+# linearly reaches 0 at this ceiling; outputs are clamped.  Calibration against
+# real multi-speaker test recordings is explicitly still required before
+# production thresholds.
+PRONUNCIATION_DISTANCE_CEILING: Final[float] = 100.0
+PRONUNCIATION_COVERAGE_PENALTY: Final[float] = 50.0
+PRONUNCIATION_COLLAPSED_COVERAGE_THRESHOLD: Final[float] = 0.5
+PRONUNCIATION_CALIBRATION_VERSION: Final[str] = "provisional-linear-v2-cmn"
 
 # Reference active-window scan.  Conservative shrink removes padded edge frames.
 ACTIVE_WINDOW_SCAN_FRAME_MS: Final[float] = 10.0
@@ -55,7 +61,6 @@ ACTIVE_WINDOW_SLOT_END_RESERVE_MS: Final[float] = 40.0
 # rendered reference itself remains Agent 3's original N-beat phrase.  This
 # evaluation-side temporary reference is never written back to synthesis.
 REPEATED_REPETITIONS: Final[int] = 2
-REPEATED_GAP_MS: Final[float] = 2.0 * 1090.9
 
 
 @dataclass(frozen=True)
@@ -109,7 +114,11 @@ class PronunciationEvaluation:
 def extract_mfcc_with_deltas(
     samples: np.ndarray, sample_rate: int = SAMPLE_RATE_HZ
 ) -> np.ndarray:
-    """Extract chronological MFCC + delta features; reject short/empty frames."""
+    """Extract chronological MFCC + delta features; reject short/empty frames.
+
+    Cepstral mean normalization is applied per coefficient before deltas so
+    features are invariant to constant recording gain.
+    """
 
     array = np.asarray(samples, dtype=float).reshape(-1)
     if array.size == 0:
@@ -134,6 +143,7 @@ def extract_mfcc_with_deltas(
         raise ValueError("no MFCC frames")
     if not np.all(np.isfinite(mfcc)):
         raise ValueError("non-finite MFCC frames")
+    mfcc = mfcc - np.mean(mfcc, axis=1, keepdims=True)
     delta = librosa.feature.delta(mfcc)
     if delta.shape != mfcc.shape or not np.all(np.isfinite(delta)):
         raise ValueError("non-finite/delta-mismatched MFCC frames")
@@ -182,10 +192,16 @@ def estimate_reference_syllable_windows(
         next_onset = (
             onsets[index + 1] if index + 1 < len(onsets) else onset + slot_duration
         )
-        slot_end = min(duration_ms, next_onset - ACTIVE_WINDOW_SLOT_END_RESERVE_MS)
+        slot_end = min(
+            duration_ms,
+            next_onset - ACTIVE_WINDOW_SLOT_END_RESERVE_MS,
+            onset + slot_duration,
+        )
         if slot_end <= onset:
             slot_end = min(duration_ms, next_onset)
         scan_end = min(next_onset, duration_ms)
+        if slot_end > onset:
+            scan_end = min(scan_end, slot_end)
         found = _scan_active_bounds_ms(samples, sample_rate, onset, scan_end)
         if found is None:
             active_start = onset
@@ -210,6 +226,11 @@ def estimate_reference_syllable_windows(
             active_end = min(scan_end, onset + min_duration_ms)
         if active_end <= active_start:
             active_end = min(duration_ms, active_start + min_duration_ms)
+            if slot_end > onset:
+                active_end = min(active_end, slot_end)
+        if slot_end > onset:
+            active_start = min(max(0.0, active_start), slot_end)
+            active_end = min(active_end, slot_end)
         windows.append(
             SyllableWindow(
                 index=index,
@@ -234,27 +255,19 @@ def _scan_active_bounds_ms(
     if end_sample - start_sample < max(1, frame_len // 2):
         return None
 
-    local = samples[start_sample:end_sample]
+    local = np.ascontiguousarray(samples[start_sample:end_sample], dtype=float)
     if (
         local.size == 0
         or float(np.max(np.abs(local))) <= ACTIVE_WINDOW_ABSOLUTE_THRESHOLD
     ):
         return None
     if local.size >= frame_len:
-        usable = local.size - ((local.size - frame_len) % hop)
-        # Build only full frames; np.lib.stride_tricks keeps this inexpensive.
-        count = max(0, 1 + (usable - frame_len) // hop) if usable >= frame_len else 0
-        if count:
-            strided = np.lib.stride_tricks.as_strided(
-                local,
-                shape=(count, frame_len),
-                strides=(local.strides[0] * hop, local.strides[0]),
-            )
-            rms_values = np.sqrt(np.mean(np.square(strided), axis=1))
-            offsets_ms = np.arange(count, dtype=float) * ACTIVE_WINDOW_SCAN_HOP_MS
-        else:
-            rms_values = np.asarray([])
-            offsets_ms = np.asarray([])
+        count = 1 + (local.size - frame_len) // hop
+        framed = np.lib.stride_tricks.sliding_window_view(local, frame_len)[
+            ::hop
+        ][:count]
+        rms_values = np.sqrt(np.mean(np.square(framed), axis=1))
+        offsets_ms = np.arange(count, dtype=float) * ACTIVE_WINDOW_SCAN_HOP_MS
     else:
         rms_values = np.asarray([float(np.sqrt(np.mean(np.square(local))))])
         offsets_ms = np.asarray([0.0])
@@ -299,11 +312,11 @@ def pronunciation_calibration(normalized_mean_distance: float) -> float:
 
 
 def clamp_score(value: float) -> float:
-    """Clamp numeric score to [0,100], rejecting NaN."""
+    """Clamp numeric score to [0,100], rejecting non-finite values."""
 
     numeric = float(value)
-    if math.isnan(numeric):
-        raise ValueError("score cannot be NaN")
+    if not math.isfinite(numeric):
+        raise ValueError("score must be finite")
     return max(0.0, min(100.0, numeric))
 
 
@@ -371,11 +384,32 @@ def map_reference_syllables_through_warping_path(
 
 
 def pronunciation_distance(mappings: list[SyllableMapping]) -> float:
-    """Normalized mean per-syllable DTW frame cost; silence/outside excluded."""
+    """Mean per-syllable DTW frame cost plus near-collapsed coverage penalty.
+
+    Moderate user/reference frame-count ratios are normal DTW warp
+    redistribution and add no penalty.  Only coverage below
+    ``PRONUNCIATION_COLLAPSED_COVERAGE_THRESHOLD`` adds
+    ``PRONUNCIATION_COVERAGE_PENALTY * (threshold - coverage) / threshold``.
+    """
 
     if not mappings:
         raise ValueError("no syllables")
-    per_syllable = [mapping.normalized_mean_frame_cost for mapping in mappings]
+    threshold = PRONUNCIATION_COLLAPSED_COVERAGE_THRESHOLD
+    per_syllable: list[float] = []
+    for mapping in mappings:
+        coverage = min(
+            1.0,
+            len(mapping.user_frames) / max(1, len(mapping.reference_frames)),
+        )
+        if coverage < threshold:
+            coverage_penalty = (
+                PRONUNCIATION_COVERAGE_PENALTY
+                * (threshold - coverage)
+                / threshold
+            )
+        else:
+            coverage_penalty = 0.0
+        per_syllable.append(mapping.normalized_mean_frame_cost + coverage_penalty)
     return float(sum(per_syllable) / len(per_syllable))
 
 
@@ -440,34 +474,71 @@ def build_repeated_reference(
     syllable_onsets_ms: list[float],
     reference_f0_hz: list[float],
     *,
-    gap_ms: float = REPEATED_GAP_MS,
+    gap_ms: float | None = None,
+    beat_ms: float | None = None,
 ) -> tuple[np.ndarray, list[float], list[float]]:
-    """Construct in-memory 2x + 2-beat-gap reference for actual Phase 3/4."""
+    """Construct in-memory repeated reference; gap defaults to two derived beats."""
 
     reference = np.asarray(reference_samples, dtype=float).reshape(-1)
+    if reference.size == 0:
+        raise ValueError("empty reference audio")
+    if not np.all(np.isfinite(reference)):
+        raise ValueError("non-finite reference audio")
     n = len(syllable_onsets_ms)
-    if n == 0 or len(reference_f0_hz) != n or sample_rate <= 0:
+    if (
+        n == 0
+        or len(reference_f0_hz) != n
+        or not math.isfinite(sample_rate)
+        or sample_rate <= 0
+    ):
         raise ValueError("invalid repeated reference metadata")
-    onsets = [float(value) for value in syllable_onsets_ms]
-    phrase_duration_ms = onsets[-1] + (
-        onsets[1] - onsets[0] if len(onsets) > 1 else 1090.9
-    )
-    # Agent 3 renders exactly N beats for N syllables. Prefer measured phrase
-    # spacing + last slot length from onset spacing; cap copy length safely.
-    beat_ms = onsets[1] - onsets[0] if len(onsets) > 1 else 1090.9
-    phrase_duration_ms = n * beat_ms
+    try:
+        onsets = [float(value) for value in syllable_onsets_ms]
+        f0 = [float(value) for value in reference_f0_hz]
+    except (TypeError, ValueError) as exc:
+        raise ValueError("invalid repeated reference metadata") from exc
+    if not all(math.isfinite(value) and value >= 0.0 for value in onsets):
+        raise ValueError("invalid syllable onsets")
+    if any(onsets[index + 1] <= onsets[index] for index in range(n - 1)):
+        raise ValueError("syllable onsets must be strictly increasing")
+    if not all(math.isfinite(value) and value > 0.0 for value in f0):
+        raise ValueError("invalid reference F0 metadata")
+
+    if beat_ms is not None:
+        beat = float(beat_ms)
+        if not math.isfinite(beat) or beat <= 0.0:
+            raise ValueError("invalid repeated reference beat")
+    elif n > 1:
+        spacings = [onsets[index + 1] - onsets[index] for index in range(n - 1)]
+        beat = float(np.median(spacings))
+        if not math.isfinite(beat) or beat <= 0.0:
+            raise ValueError("invalid repeated reference beat")
+    else:
+        beat = reference.size / sample_rate * 1000.0
+        if not math.isfinite(beat) or beat <= 0.0:
+            beat = T_BEAT_MS
+    gap = 2.0 * beat if gap_ms is None else float(gap_ms)
+    if not math.isfinite(gap) or gap < 0.0:
+        raise ValueError("invalid repeated reference gap")
+
+    phrase_duration_ms = onsets[-1] + beat
+    if not math.isfinite(phrase_duration_ms) or phrase_duration_ms <= 0.0:
+        raise ValueError("invalid repeated reference metadata")
     source_len = min(
         reference.size, max(1, round(phrase_duration_ms * sample_rate / 1000.0))
     )
-    repeated_onsets = onsets + [value + phrase_duration_ms + gap_ms for value in onsets]
-    repeated_f0 = list(reference_f0_hz) + list(reference_f0_hz)
-    total_ms = (2 * n + 2) * beat_ms
-    total_samples = max(source_len, round(total_ms * sample_rate / 1000.0))
+    repeated_onsets = onsets + [
+        value + phrase_duration_ms + gap for value in onsets
+    ]
+    repeated_f0 = f0 + f0
+    second_offset = round((phrase_duration_ms + gap) * sample_rate / 1000.0)
+    total_samples = max(
+        round((2.0 * phrase_duration_ms + gap) * sample_rate / 1000.0),
+        second_offset + source_len,
+    )
     output = np.zeros(total_samples, dtype=float)
     output[:source_len] = reference[:source_len]
-    second_offset = round((phrase_duration_ms + gap_ms) * sample_rate / 1000.0)
-    if second_offset + source_len <= output.size:
-        output[second_offset : second_offset + source_len] = reference[:source_len]
+    output[second_offset : second_offset + source_len] = reference[:source_len]
     return output, repeated_onsets, repeated_f0
 
 
@@ -495,6 +566,8 @@ __all__ = [
     "HOP_LENGTH_SAMPLES",
     "N_MFCC",
     "N_MFCC_WITH_DELTA",
+    "PRONUNCIATION_COLLAPSED_COVERAGE_THRESHOLD",
+    "PRONUNCIATION_COVERAGE_PENALTY",
     "PRONUNCIATION_DISTANCE_CEILING",
     "SyllableMapping",
     "SyllableWindow",

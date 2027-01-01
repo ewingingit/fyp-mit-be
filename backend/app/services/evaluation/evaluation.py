@@ -7,7 +7,7 @@ Pipeline per attempt:
 3. normalize reference to 16 kHz mono temporary WAV if needed;
 4. attach *server-read* original phrase reference path + syllable onsets + F0;
 5. run full gap-compensated MFCC-DTW; score aligned reference-active syllable
-   windows; calculate prosody from DTW warping intensity only;
+   windows; calculate prosody from DTW warping path and syllable onset timing;
 6. Phases 3/4 only: per-syllable voiced F0 + DTW pitch accuracy;
    Phase 5 pitch remains ``None``/not gated;
 7. return pure clamped 0-100 scores.  Failure raises safe
@@ -43,7 +43,9 @@ from ..audio_normalization.audio_normalization import (
 from ..f0_calibration.pitch import evaluate_pitch_phases_3_4
 from ..pronunciation.pronunciation import (
     FRAME_LENGTH_SAMPLES,
+    HOP_LENGTH_MS,
     SAMPLE_RATE_HZ,
+    SyllableWindow,
     build_repeated_reference,
     estimate_reference_syllable_windows,
     evaluate_pronunciation_mfcc_dtw,
@@ -59,6 +61,7 @@ MIN_TOTAL_DURATION_MS: Final[float] = 200.0
 MIN_SPEECH_PEAK_RMS: Final[float] = 0.0005
 MIN_SPEECH_ACTIVE_FRAMES: Final[int] = 3
 MIN_REFERENCE_DURATION_MS: Final[float] = 100.0
+MIN_REFERENCE_SYLLABLE_PEAK: Final[float] = 1e-4
 
 
 class EvaluationError(RuntimeError):
@@ -146,6 +149,46 @@ def validate_phrase_reference_metadata(metadata: PhraseReferenceMetadata) -> Non
         )
 
 
+def _reference_beat_ms(
+    onsets: list[float] | np.ndarray,
+    reference: np.ndarray,
+    sample_rate: int,
+) -> float:
+    """Derive reference beat spacing from onsets or a single-syllable duration."""
+
+    if not math.isfinite(sample_rate) or sample_rate <= 0:
+        raise EvaluationError(
+            "MISSING_REFERENCE_METADATA", "Reference timing metadata is invalid."
+        )
+    reference_array = np.asarray(reference)
+    values = [float(value) for value in onsets]
+    if not values or not all(math.isfinite(value) for value in values):
+        raise EvaluationError(
+            "MISSING_REFERENCE_METADATA", "Reference timing metadata is invalid."
+        )
+    if len(values) >= 2:
+        spacings = [
+            values[index + 1] - values[index] for index in range(len(values) - 1)
+        ]
+        if not all(math.isfinite(value) and value > 0.0 for value in spacings):
+            raise EvaluationError(
+                "MISSING_REFERENCE_METADATA", "Reference timing metadata is invalid."
+            )
+        beat_ms = float(np.median(spacings))
+    else:
+        duration_ms = reference_array.size / sample_rate * 1000.0
+        beat_ms = (
+            duration_ms
+            if math.isfinite(duration_ms) and duration_ms > 0
+            else T_BEAT_MS
+        )
+    if not math.isfinite(beat_ms) or beat_ms <= 0.0:
+        raise EvaluationError(
+            "MISSING_REFERENCE_METADATA", "Reference timing metadata is invalid."
+        )
+    return float(beat_ms)
+
+
 def evaluate_phase_scores(
     phase_number: int, scores: EvaluationScores, overridden: bool = False
 ) -> bool:
@@ -198,8 +241,9 @@ def evaluate_recorded_attempt(
     evaluation_f0 = list(reference_metadata.reference_f0_hz)
 
     user_duration_ms = user.size / sample_rate * 1000.0
+    beat_ms = _reference_beat_ms(evaluation_onsets, reference, sample_rate)
     use_repeated = should_use_repeated_reference(
-        phase_number, user_duration_ms, n, beat_ms=T_BEAT_MS
+        phase_number, user_duration_ms, n, beat_ms=beat_ms
     )
     if use_repeated:
         evaluation_reference, evaluation_onsets, evaluation_f0 = (
@@ -208,7 +252,8 @@ def evaluate_recorded_attempt(
                 sample_rate,
                 evaluation_onsets,
                 evaluation_f0,
-                gap_ms=2.0 * T_BEAT_MS,
+                gap_ms=2.0 * beat_ms,
+                beat_ms=beat_ms,
             )
         )
 
@@ -220,6 +265,9 @@ def evaluate_recorded_attempt(
             evaluation_onsets,
             total_duration_ms=reference_duration_ms,
         )
+        _ensure_reference_windows_active(
+            evaluation_reference, sample_rate, reference_windows
+        )
         pronunciation_eval = evaluate_pronunciation_mfcc_dtw(
             evaluation_reference,
             user,
@@ -227,7 +275,13 @@ def evaluate_recorded_attempt(
             sample_rate=sample_rate,
             reference_syllable_windows=reference_windows,
         )
-        prosody_score = clamp_score(evaluate_prosody(pronunciation_eval.warping_path))
+        prosody_score = clamp_score(
+            evaluate_prosody(
+                pronunciation_eval.warping_path,
+                reference_start_ms=[window.start_ms for window in reference_windows],
+                hop_length_ms=HOP_LENGTH_MS,
+            )
+        )
         pronunciation_score = clamp_score(pronunciation_eval.score)
 
         pitch_score: float | None = None
@@ -409,6 +463,31 @@ def _reject_short_or_empty(
         )
 
 
+def _ensure_reference_windows_active(
+    reference: np.ndarray,
+    sample_rate: int,
+    windows: list[SyllableWindow],
+) -> None:
+    for window in windows:
+        start_sample = max(
+            0, int(math.floor(window.start_ms * sample_rate / 1000.0))
+        )
+        end_sample = min(
+            reference.size, int(math.ceil(window.end_ms * sample_rate / 1000.0))
+        )
+        if end_sample <= start_sample:
+            raise EvaluationError(
+                "MISSING_REFERENCE_AUDIO",
+                "Reference intoned WAV contains a silent syllable.",
+            )
+        peak = float(np.max(np.abs(reference[start_sample:end_sample])))
+        if not peak > MIN_REFERENCE_SYLLABLE_PEAK:
+            raise EvaluationError(
+                "MISSING_REFERENCE_AUDIO",
+                "Reference intoned WAV contains a silent syllable.",
+            )
+
+
 def _reject_silence_or_noise(samples: np.ndarray) -> None:
     if not has_speech_activity(samples):
         raise EvaluationError(
@@ -425,7 +504,7 @@ def has_speech_activity(samples: np.ndarray, sample_rate: int = SAMPLE_RATE_HZ) 
     silence, silence+noise, and flat/stationary noise before DSP scoring.
     """
 
-    array = np.asarray(samples, dtype=float).reshape(-1)
+    array = np.ascontiguousarray(np.asarray(samples, dtype=float).reshape(-1))
     if array.size == 0 or not np.all(np.isfinite(array)):
         return False
     frame_len = max(1, int(0.025 * sample_rate))
@@ -436,15 +515,14 @@ def has_speech_activity(samples: np.ndarray, sample_rate: int = SAMPLE_RATE_HZ) 
     count = 1 + (array.size - frame_len) // hop
     if count <= 0:
         return False
-    strided = np.lib.stride_tricks.as_strided(
-        array,
-        shape=(count, frame_len),
-        strides=(array.strides[0] * hop, array.strides[0]),
-    )
-    rms = np.sqrt(np.mean(np.square(strided), axis=1))
+    framed = np.lib.stride_tricks.sliding_window_view(array, frame_len)[::hop][
+        :count
+    ]
+    rms = np.sqrt(np.mean(np.square(framed), axis=1))
     if rms.size == 0:
         return False
-    peak = float(np.percentile(rms, 95))
+    top_count = min(MIN_SPEECH_ACTIVE_FRAMES, rms.size)
+    peak = float(np.mean(np.sort(rms)[-top_count:]))
     if peak < MIN_SPEECH_PEAK_RMS:
         return False
     noise_floor = float(np.percentile(rms, 20))
@@ -458,6 +536,7 @@ def has_speech_activity(samples: np.ndarray, sample_rate: int = SAMPLE_RATE_HZ) 
 
 def _safe_code_from_value_error(exc: ValueError) -> str:
     raw = str(exc)
+    lower = raw.lower()
     if raw in {
         "NO_VOICED_F0",
         "INSUFFICIENT_FRAMES",
@@ -465,19 +544,21 @@ def _safe_code_from_value_error(exc: ValueError) -> str:
         "UNALIGNABLE_SYLLABLES",
     }:
         return raw
-    if "no voiced F0" in raw.lower() or "no voiced f0" in raw.lower():
+    if "no voiced f0" in lower:
         return "NO_VOICED_F0"
     if (
-        "no syllables" in raw.lower()
-        or "syllable" in raw.lower()
-        and "no " in raw.lower()
+        "no dtw-aligned frames" in lower
+        or "exceeds dtw warping path" in lower
+        or "unalignable" in lower
     ):
-        return "INSUFFICIENT_SYLLABLES"
-    if "no DTW-aligned frames" in raw or "unalignable" in raw.lower():
         return "UNALIGNABLE_SYLLABLES"
-    if "empty" in raw.lower() or "short" in raw.lower():
+    if "no mfcc frames" in lower or "shorter than one mfcc frame" in lower:
+        return "INSUFFICIENT_FRAMES"
+    if "no syllables" in lower or ("syllable" in lower and "no " in lower):
+        return "INSUFFICIENT_SYLLABLES"
+    if "empty" in lower or "short" in lower:
         return "AUDIO_TOO_SHORT"
-    if "non-finite" in raw.lower():
+    if "non-finite" in lower:
         return "INVALID_AUDIO"
     return "DSP_FAILED"
 

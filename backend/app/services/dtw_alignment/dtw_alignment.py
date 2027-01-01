@@ -80,6 +80,8 @@ def run_dtw(reference_features: np.ndarray, user_features: np.ndarray) -> DtwRes
     accumulated, reversed_wp = librosa.sequence.dtw(
         C=local_costs,
         metric=DTW_METRIC,
+        weights_add=DTW_WEIGHTS_ADD,
+        weights_mul=DTW_WEIGHTS_MUL,
         subseq=DTW_SUBSEQ,
         backtrack=True,
         global_constraints=DTW_GLOBAL_CONSTRAINTS,

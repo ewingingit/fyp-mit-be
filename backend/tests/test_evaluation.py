@@ -15,6 +15,9 @@ from backend.app.services.evaluation.evaluation import (
     EvaluationError,
     EvaluationScores,
     PhraseReferenceMetadata,
+    _reference_beat_ms,
+    _safe_code_from_value_error,
+    evaluate_phase_scores,
     evaluate_recorded_attempt,
     has_speech_activity,
 )
@@ -23,6 +26,7 @@ from backend.app.services.create_sentence.syllable_stress import (
     HeuristicSyllabificationBackend,
     SyllableStressService,
 )
+from backend.app.services.pronunciation.pronunciation import build_repeated_reference
 from backend.app.services.soulx_singer.renderer import FakeSoulXRenderer
 from backend.app.services.vocal_calibration.comfortable_pitch import PitchTargets
 
@@ -124,6 +128,146 @@ def test_has_speech_activity_rejects_silence_and_stationary_noise_accepts_dynami
     assert not has_speech_activity(rng.normal(0, 0.02, SR))
     reference, _metadata = rendered_reference()
     assert has_speech_activity(reference)
+
+
+def test_has_speech_activity_accepts_sparse_on_beat_taps() -> None:
+    samples = np.zeros(int(3 * SR))
+    length = int(0.04 * SR)
+    t = np.arange(length) / SR
+    burst = 0.2 * np.sin(2 * np.pi * 440.0 * t)
+    for beat in range(3):
+        start = int((beat + 0.2) * SR)
+        samples[start : start + length] = burst
+    assert has_speech_activity(samples)
+
+
+def test_evaluation_on_beat_leading_trailing_silence_and_scaled_reference_high() -> (
+    None
+):
+    reference, metadata = rendered_reference()
+    pad = np.zeros(int(0.15 * SR))
+    for padded in [
+        np.concatenate([pad, reference]),
+        np.concatenate([reference, pad]),
+    ]:
+        scores = evaluate(3, padded, reference, metadata)
+        assert scores.prosody_score > 90
+        assert scores.pronunciation_score > 90
+    for factor in (0.5, 2.0):
+        scores = evaluate(3, reference * factor, reference, metadata)
+        assert scores.prosody_score > 99
+        assert scores.pronunciation_score > 95
+
+
+def test_evaluation_stretched_phrase_keeps_scores_bounded_and_reduced() -> None:
+    reference, metadata = rendered_reference()
+    perfect = evaluate(3, reference, reference, metadata)
+    for factor in (0.95, 1.05):
+        scores = evaluate(
+            3, _scale_rendered_phrase(reference, factor), reference, metadata
+        )
+        assert 0 <= scores.prosody_score < perfect.prosody_score
+        assert scores.prosody_score > 80
+        assert scores.pronunciation_score > 80
+
+
+def test_evaluation_repeated_reference_exact_scores_high() -> None:
+    reference, metadata = rendered_reference()
+    beat_ms = metadata.syllable_onsets_ms[1] - metadata.syllable_onsets_ms[0]
+    repeated, _onsets, _f0 = build_repeated_reference(
+        reference,
+        SR,
+        metadata.syllable_onsets_ms,
+        metadata.reference_f0_hz,
+        gap_ms=2.0 * beat_ms,
+    )
+    scores = evaluate(3, repeated, reference, metadata)
+    assert scores.pronunciation_score > 95
+    assert scores.prosody_score > 95
+    assert scores.pitch_score is not None and scores.pitch_score > 95
+
+
+@pytest.mark.parametrize("phase", [3, 5])
+def test_evaluation_truncated_final_syllable_fails_phase_gate(phase: int) -> None:
+    reference, metadata = rendered_reference()
+    exact = evaluate(3, reference, reference, metadata)
+    final_onset_ms = metadata.syllable_onsets_ms[-1]
+    truncated = reference[: int(final_onset_ms * SR / 1000.0)]
+    scores = evaluate(phase, truncated, reference, metadata)
+    assert scores.pronunciation_score < 80 or scores.prosody_score < 80
+    assert not evaluate_phase_scores(phase, scores)
+    if phase == 3:
+        assert scores.pitch_score is not None
+        assert exact.pitch_score is not None
+        assert scores.pitch_score < exact.pitch_score - 10
+
+
+def test_evaluation_silent_user_syllable_lowers_pitch_and_fails_gate() -> None:
+    reference, metadata = rendered_reference()
+    exact = evaluate(3, reference, reference, metadata)
+    silent_user = reference.copy()
+    start = int(metadata.syllable_onsets_ms[0] * SR / 1000.0)
+    end = int(metadata.syllable_onsets_ms[1] * SR / 1000.0)
+    silent_user[start:end] = 0.0
+    scores = evaluate(3, silent_user, reference, metadata)
+    assert exact.pitch_score is not None
+    assert scores.pitch_score is not None
+    assert scores.pitch_score < exact.pitch_score - 10
+    assert not evaluate_phase_scores(3, scores)
+
+
+def test_evaluation_silent_reference_syllable_raises_missing_reference_audio() -> (
+    None
+):
+    reference, metadata = rendered_reference()
+    onsets = metadata.syllable_onsets_ms
+    silent = reference.copy()
+    start = int(onsets[1] * SR / 1000.0)
+    end = int(onsets[2] * SR / 1000.0)
+    silent[start:end] = 0.0
+    with pytest.raises(EvaluationError) as error:
+        evaluate(5, reference, silent, metadata)
+    assert error.value.code == "MISSING_REFERENCE_AUDIO"
+    assert error.value.safe_message == "Reference intoned WAV contains a silent syllable."
+
+
+def test_reference_beat_ms_derives_from_onsets_or_duration() -> None:
+    reference = np.zeros(2 * SR)
+    assert _reference_beat_ms([0.0, 500.0, 1000.0], reference, SR) == pytest.approx(
+        500.0
+    )
+    assert _reference_beat_ms([0.0], reference, SR) == pytest.approx(2000.0)
+    assert _reference_beat_ms([0.0], np.asarray([]), SR) == pytest.approx(T_BEAT_MS)
+    for bad in [[], [0.0, float("nan")], [0.0, 300.0, 300.0]]:
+        with pytest.raises(EvaluationError) as error:
+            _reference_beat_ms(bad, reference, SR)
+        assert error.value.code == "MISSING_REFERENCE_METADATA"
+
+
+@pytest.mark.parametrize(
+    ("message", "expected_code"),
+    [
+        ("NO_VOICED_F0", "NO_VOICED_F0"),
+        ("no voiced F0 frames", "NO_VOICED_F0"),
+        ("reference syllable 2 has no DTW-aligned frames", "UNALIGNABLE_SYLLABLES"),
+        (
+            "reference syllable 1 reference frame 20 exceeds DTW warping path",
+            "UNALIGNABLE_SYLLABLES",
+        ),
+        ("unalignable syllables", "UNALIGNABLE_SYLLABLES"),
+        ("no MFCC frames", "INSUFFICIENT_FRAMES"),
+        ("audio shorter than one MFCC frame", "INSUFFICIENT_FRAMES"),
+        ("INSUFFICIENT_FRAMES", "INSUFFICIENT_FRAMES"),
+        ("no syllables", "INSUFFICIENT_SYLLABLES"),
+        ("syllable window count mismatch", "DSP_FAILED"),
+        ("empty audio", "AUDIO_TOO_SHORT"),
+        ("non-finite audio", "INVALID_AUDIO"),
+    ],
+)
+def test_safe_code_from_value_error_mapping(
+    message: str, expected_code: str
+) -> None:
+    assert _safe_code_from_value_error(ValueError(message)) == expected_code
 
 
 def test_unsupported_phase_missing_reference_invalid_trim_and_short() -> None:

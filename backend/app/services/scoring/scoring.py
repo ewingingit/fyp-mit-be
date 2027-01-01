@@ -72,20 +72,16 @@ __all__ = [
 
 
 def clamp_score(value: float) -> float:
-    """Clamp a real numeric score to [0, 100].
+    """Clamp a finite numeric score to [0, 100].
 
-    Non-finite values are rejected rather than converted into a falsely
-    successful or failed measured score.  ``None`` has no meaning here; callers
-    preserve unevaluated scores as ``None``.
+    Non-finite values (NaN, +inf, -inf) are rejected rather than converted into
+    a falsely successful or failed measured score.  ``None`` has no meaning
+    here; callers preserve unevaluated scores as ``None``.
     """
 
     numeric = float(value)
-    if math.isnan(numeric):
-        raise ValueError("Score cannot be NaN.")
-    if numeric == math.inf:
-        return SCORE_MAX
-    if numeric == -math.inf:
-        return SCORE_MIN
+    if not math.isfinite(numeric):
+        raise ValueError("Score must be a finite number.")
     return max(SCORE_MIN, min(SCORE_MAX, numeric))
 
 
