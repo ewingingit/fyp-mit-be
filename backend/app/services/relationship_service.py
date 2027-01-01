@@ -24,7 +24,12 @@ def _rows(data: Any) -> list[Mapping[str, Any]]:
     return [row for row in data if isinstance(row, Mapping)] if isinstance(data, list) else []
 
 
-def _request(row: Mapping[str, Any]) -> ClinicianPatientRequest:
+def _request(
+    row: Mapping[str, Any],
+    *,
+    clinician_display_name: str | None = None,
+    patient_display_name: str | None = None,
+) -> ClinicianPatientRequest:
     return ClinicianPatientRequest(
         id=str(row.get("id") or ""),
         clinician_id=str(row.get("clinician_id") or ""),
@@ -33,7 +38,33 @@ def _request(row: Mapping[str, Any]) -> ClinicianPatientRequest:
         created_at=str(row.get("created_at") or ""),
         updated_at=str(row.get("updated_at") or ""),
         responded_at=str(row["responded_at"]) if row.get("responded_at") else None,
+        clinician_display_name=clinician_display_name,
+        patient_display_name=patient_display_name,
     )
+
+
+def _display_names(user_ids: list[str]) -> dict[str, str | None]:
+    normalized_ids = sorted({user_id for user_id in user_ids if user_id})
+    if not normalized_ids:
+        return {}
+    try:
+        result = (
+            get_supabase_client().from_("user_profiles")
+            .select("user_id,display_name").in_("user_id", normalized_ids).execute()
+        )
+    except Exception as exc:
+        logger.exception("Profile display names could not be retrieved")
+        raise _safe_error(
+            "RELATIONSHIP_UNAVAILABLE", "Access requests could not be retrieved.", 503
+        ) from exc
+    names: dict[str, str | None] = {}
+    for row in _rows(result.data if result else None):
+        user_id = str(row.get("user_id") or "")
+        if not user_id:
+            continue
+        raw = row.get("display_name")
+        names[user_id] = str(raw).strip() if raw is not None else None
+    return names
 
 
 def _safe_error(code: str, message: str, status_code: int) -> HTTPException:
@@ -88,7 +119,24 @@ def list_requests(user: UserProfile) -> list[ClinicianPatientRequest]:
     key = "patient_id" if user.role == "patient" else "clinician_id"
     try:
         result = get_supabase_client().from_(TABLE).select(_COLUMNS).eq(key, user.user_id).execute()
-        return [_request(row) for row in _rows(result.data if result else None)]
+        rows = _rows(result.data if result else None)
+        names = _display_names(
+            [
+                str(row.get(field) or "")
+                for row in rows
+                for field in ("clinician_id", "patient_id")
+            ]
+        )
+        return [
+            _request(
+                row,
+                clinician_display_name=names.get(str(row.get("clinician_id") or "")),
+                patient_display_name=names.get(str(row.get("patient_id") or "")),
+            )
+            for row in rows
+        ]
+    except HTTPException:
+        raise
     except Exception as exc:
         logger.exception("Clinician-patient access request listing failed")
         raise _safe_error("RELATIONSHIP_UNAVAILABLE", "Access requests could not be retrieved.", 503) from exc
@@ -217,11 +265,15 @@ def patient_profiles_for_clinician(clinician_id: str) -> list[dict[str, str]]:
     try:
         result = (
             get_supabase_client().from_("user_profiles")
-            .select("user_id,role,created_at,updated_at")
+            .select("user_id,role,display_name,created_at,updated_at")
             .in_("user_id", patient_ids).eq("role", "patient").execute()
         )
         return [
-            {key: str(row[key]) for key in ("user_id", "role", "created_at", "updated_at") if row.get(key) is not None}
+            {
+                key: str(row[key])
+                for key in ("user_id", "role", "display_name", "created_at", "updated_at")
+                if row.get(key) is not None
+            }
             for row in _rows(result.data if result else None)
         ]
     except Exception as exc:

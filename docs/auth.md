@@ -40,7 +40,9 @@ Implemented endpoints under `/api/v1`:
 | `POST /auth/signup` | Register email/password with a required `patient` or `clinician` role; create the corresponding profile. |
 | `POST /auth/login` | Authenticate email/password and return the access/refresh credentials required by the client, plus the user's profile. |
 | `POST /auth/logout` | Revoke/sign out the refresh session where supported; the client also discards its local credentials. |
-| `GET /auth/me` | Return the authenticated user's ID, email, role, and basic profile. |
+| `GET /auth/me` | Return the authenticated user's ID, email, role, display name, and profile timestamps. |
+| `GET /profile` | Return the authenticated user's own profile in the standard envelope. |
+| `PATCH /profile` | Update the caller's `display_name` only. Role, email, and user ID are immutable. |
 | `POST /clinician-patient-requests` | Clinician requests access using a patient's unique account ID. Creates a pending request only; grants no data access. |
 | `GET /clinician-patient-requests` | Return the authenticated user's relevant incoming/outgoing requests and their statuses. |
 | `POST /clinician-patient-requests/{request_id}/approve` | The addressed patient approves a pending request, creating an active clinician-patient relationship. |
@@ -49,6 +51,25 @@ Implemented endpoints under `/api/v1`:
 | `GET /patients` | Clinician lists only patients with an approved active relationship. |
 
 JSON success and error bodies follow the backend's standard `{code, message, data}` envelope. Use `401` for absent/invalid authentication, `403` for an authenticated but unauthorized action, `404` for inaccessible or missing resources, and `409` for duplicate or conflicting pending/active relationships. Avoid revealing whether an arbitrary email or patient ID belongs to an account in unauthenticated responses.
+
+### Profile
+
+`GET /api/v1/profile` returns the same resolved profile shape used by `/auth/me` and login/refresh:
+
+```json
+{
+  "user_id": "uuid",
+  "email": "patient@example.test",
+  "role": "patient",
+  "display_name": "Maya Chen",
+  "created_at": "2026-12-29T00:00:00+00:00",
+  "updated_at": "2026-12-30T00:00:00+00:00"
+}
+```
+
+`PATCH /api/v1/profile` accepts exactly one field, `display_name` (`string | null`). Values are trimmed with internal whitespace collapsed, limited to 80 printable characters, and blank strings normalize to `null` (clear the name). Unknown fields, including `role`, `email`, and `user_id`, fail with `422 VALIDATION_ERROR`. The update is scoped to the verified caller's `user_id`; the role from `user_profiles` and the email from Supabase Auth are never changed here. Database failures and a missing profile row return `503 PROFILE_UNAVAILABLE`. Both roles can read and update their own profile.
+
+The optional `display_name` is included in the login, refresh, and `/auth/me` profile objects. Approved patient listings (`GET /patients`) include `display_name`, and each access request in `GET /clinician-patient-requests` carries optional `clinician_display_name` and `patient_display_name` values for the two linked accounts.
 
 ### Authentication flow
 
@@ -61,7 +82,7 @@ JSON success and error bodies follow the backend's standard `{code, message, dat
 
 The SQL migrations implement these concepts:
 
-- **User profile:** `user_id` (primary/foreign key to Supabase Auth user), `role` constrained to `patient | clinician`, and timestamps. Keep email authoritative in Supabase Auth rather than duplicating it unless a concrete query need requires a synchronized copy.
+- **User profile:** `user_id` (primary/foreign key to Supabase Auth user), `role` constrained to `patient | clinician`, optional `display_name` (1–80 trimmed printable characters), and timestamps. Keep email authoritative in Supabase Auth rather than duplicating it unless a concrete query need requires a synchronized copy. The display name is profile data only; authorization continues to use the server-resolved role.
 - **Clinician-patient request/relationship:** UUID, `clinician_id`, `patient_id`, status (`pending | approved | rejected | revoked` or an active relationship plus a separate request record), created/updated/responded timestamps. Enforce valid role pairings, prevent duplicate active relationships and ambiguous duplicate pending requests, and ensure only the addressed patient can approve or reject.
 - **Ownership fields:** associate vocal calibrations, therapy sessions, and calibrated/generated patient phrases with `patient_id`; attempts inherit patient ownership through their session. Only ownerless uncalibrated phrases remain in the shared public catalogue. Preserve ownership when deriving child-resource access.
 
@@ -83,8 +104,8 @@ Authentication is not feature-gated: protected endpoints fail closed in every en
 
 ## Implementation phases
 
-1. **Contracts and schema:** implemented profile/relationship migrations, ownership fields, indexes, constraints, and fixtures. Migrations remain unapplied.
-2. **Auth service and account endpoints:** Supabase Auth signup/login/refresh/logout/me and development seeding are implemented.
+1. **Contracts and schema:** implemented profile/relationship/display-name migrations, ownership fields, indexes, constraints, and fixtures. Migrations remain unapplied.
+2. **Auth service and account endpoints:** Supabase Auth signup/login/refresh/logout/me and development seeding are implemented; `/profile` reads and updates the authenticated caller's own profile.
 3. **Authorization primitives:** verified bearer-token dependencies and role/ownership checks return consistent envelopes.
 4. **Approval workflow:** request/list/approve/reject/revoke behavior is implemented; only active approvals grant clinician access.
 5. **Protected data APIs:** calibration/session ownership and nested attempt checks are implemented, including clinician-only approved-patient override.

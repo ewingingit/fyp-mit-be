@@ -16,13 +16,14 @@ from __future__ import annotations
 import re
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from ..core.constants import (
     PHRASE_BPM_MAX,
     PHRASE_BPM_MIN,
     PHRASE_PREVIEW_BPM_MAX,
     PHRASE_PREVIEW_BPM_MIN,
+    PROFILE_DISPLAY_NAME_MAX_LENGTH,
 )
 
 SyllableStress = Literal["low", "high"]
@@ -141,14 +142,39 @@ class ClinicianPatientRequest(BaseModel):
     created_at: str
     updated_at: str
     responded_at: str | None = None
+    clinician_display_name: str | None = None
+    patient_display_name: str | None = None
 
 
 class UserProfile(BaseModel):
     user_id: str
     email: str
     role: Literal["patient", "clinician"]
+    display_name: str | None = None
     created_at: str | None = None
     updated_at: str | None = None
+
+
+class ProfileUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    display_name: str | None
+
+    @field_validator("display_name")
+    @classmethod
+    def normalize_display_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = " ".join(value.split())
+        if not normalized:
+            return None
+        if len(normalized) > PROFILE_DISPLAY_NAME_MAX_LENGTH:
+            raise ValueError(
+                f"display_name must be at most {PROFILE_DISPLAY_NAME_MAX_LENGTH} characters"
+            )
+        if any(not char.isprintable() for char in normalized):
+            raise ValueError("display_name must not contain control characters")
+        return normalized
 
 
 class AuthResult(BaseModel):
@@ -187,6 +213,7 @@ __all__ = [
     "AuthSignup",
     "ClinicianPatientRequest",
     "ClinicianPatientRequestCreate",
+    "ProfileUpdate",
     "UserProfile",
     "AttemptMetadata",
     "AttemptPhaseNumber",

@@ -109,11 +109,12 @@ Sidecar-only settings (`SOULX_HOME`, `SOULX_MODEL_PATH`, `SOULX_PROMPTS_DIR`, `S
 
 ## Database
 
-SQL migrations live in `backend/app/db/supabase/migrations/` and are not applied automatically. Apply them in timestamp order to a disposable local Supabase project first. Authentication requires `20261229000000_user_profiles.sql`; ownership and clinician relationships require `20261229010000_patient_ownership_and_relationships.sql`. Do not run migrations against a remote project without explicit review and deployment approval.
+SQL migrations live in `backend/app/db/supabase/migrations/` and are not applied automatically. Apply them in timestamp order to a disposable local Supabase project first. Authentication requires `20261229000000_user_profiles.sql`; ownership and clinician relationships require `20261229010000_patient_ownership_and_relationships.sql`; editable display names require `20261231000000_profile_display_name.sql`. Do not run migrations against a remote project without explicit review and deployment approval.
 
 ### Authentication and patient access
 
-- Routes: `POST /api/v1/auth/signup`, `/login`, `/refresh`, `/logout`; `GET /api/v1/auth/me`. Signup role allowlist is `patient | clinician`; password length is 12–128 characters.
+- Routes: `POST /api/v1/auth/signup`, `/login`, `/refresh`, `/logout`; `GET /api/v1/auth/me`. Signup role allowlist is `patient | clinician`; password length is 12–128 characters. Login, refresh, and `/auth/me` profiles include the optional `display_name`.
+- Profile routes: `GET /api/v1/profile` returns the authenticated user's profile envelope; `PATCH /api/v1/profile` updates only `display_name` (whitespace normalized, 1–80 printable characters; `null` or blank clears it). Identity fields (`user_id`, `email`, `role`) and unknown fields are rejected with `422`.
 - Signup returns a generic `202 {accepted:true}` result to avoid email enumeration. If email confirmation is enabled, confirm email then log in.
 - Login/refresh return access and refresh tokens plus expiry metadata. Store both in platform secure storage; send access token as `Authorization: Bearer <access_token>`. On logout, always delete local tokens. Supabase access tokens remain valid until expiry even after refresh-session revocation.
 - Demo identities are optional local fixtures. Set local `MIT_DEMO_PASSWORD` then run `python -m backend.app.scripts.seed_demo_accounts` from repository root. Seeder is idempotent and refuses `APP_ENVIRONMENT=production`.
@@ -170,6 +171,8 @@ Options: `--comfortable-f0-hz HZ` renders against calibrated `low=HZ / high=+3 s
 | Method & path | Purpose |
 |---|---|
 | `GET /health` | Liveness check |
+| `GET /api/v1/profile` | Authenticated user's profile (including `display_name`) |
+| `PATCH /api/v1/profile` | Update own `display_name`; email, role, and user ID are immutable |
 | `POST /api/v1/phrases` | Create + synthesize + cache an intoned phrase (201) |
 | `POST /api/v1/phrases/preview` | Transient Test Phrase audition: synthesize and stream WAV bytes with no DB/Storage persistence (200) |
 | `GET /api/v1/phrases` | List shared phrases, plus caller-owned/approved patient phrases when authenticated |
@@ -196,7 +199,17 @@ There are no synthesis-jobs endpoints; phrase creation is synchronous (create + 
 JSON bodies unless marked **multipart/form-data** (send files with form fields, not a JSON body). Path params are shown as `{name}`; the only query parameter is the optional `patient_id` on `GET /api/v1/calibrations`. Authenticate first via signup/login, then use `Authorization: Bearer <access_token>` for protected operations. Patient flow: `POST /calibrations` (optional) → copy its `data.id` into `calibration_id` on `POST /phrases` → copy the phrase `id` into `phrase_id` on `POST /sessions` → submit attempts under that session. Phrase endpoints return the `Phrase` object/list directly; calibration, session, and attempt endpoints return the `{code, message, data}` envelope — take ids from `data.id` there. A clinician must be approved by the patient before accessing patient-owned resources.
 
 #### `GET /health`
-No parameters. Returns `{"status":"ok"}`.
+No parameters. Returns `{"status":"ok"}`. (The FastAPI app wraps this in the standard envelope.)
+
+#### `GET /api/v1/profile` — current user profile (200)
+Requires `Authorization: Bearer <access_token>`. No body/query. Returns `{code, message, data}` where `data` is `{user_id, email, role, display_name, created_at, updated_at}`. `email` is authoritative from Supabase Auth; `role` is resolved from `user_profiles`.
+
+#### `PATCH /api/v1/profile` — update display name (200)
+Requires `Authorization: Bearer <access_token>`. JSON body requires `display_name` (`string | null`); unknown fields are rejected.
+```json
+{ "display_name": "Maya Chen" }
+```
+`display_name` is trimmed and internal whitespace collapsed, limited to 80 printable characters. Send `null` (or a blank string) to clear it. The response is the same `{code, message, data}` profile envelope. `user_id`, `email`, and `role` cannot be changed here. Storage failure returns `503 PROFILE_UNAVAILABLE`.
 
 #### `POST /api/v1/phrases` — create + synthesize an intoned phrase (201)
 JSON body (`PhraseCreate`); only `text` is required:

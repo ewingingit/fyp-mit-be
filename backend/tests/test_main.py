@@ -27,6 +27,26 @@ def test_session_creation_cors_preflight_allows_expo_web_origin() -> None:
     )
 
 
+def test_profile_patch_preflight_allows_expo_web_origin() -> None:
+    client = TestClient(app)
+
+    response = client.options(
+        "/api/v1/profile",
+        headers={
+            "Origin": "http://localhost:8081",
+            "Access-Control-Request-Method": "PATCH",
+            "Access-Control-Request-Headers": "content-type, authorization",
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.headers["access-control-allow-origin"] == "http://localhost:8081"
+    assert "PATCH" in response.headers["access-control-allow-methods"].split(", ")
+    allowed_headers = response.headers["access-control-allow-headers"].casefold()
+    assert "content-type" in allowed_headers
+    assert "authorization" in allowed_headers
+
+
 def test_health_liveness_route() -> None:
     client = TestClient(app)
 
@@ -56,6 +76,8 @@ def test_persistent_patient_data_routes_require_authentication() -> None:
         ("post", "/api/v1/clinician-patient-requests", {"json": {"patient_id": "anything"}}),
         ("get", "/api/v1/clinician-patient-requests", {}),
         ("get", "/api/v1/patients", {}),
+        ("get", "/api/v1/profile", {}),
+        ("patch", "/api/v1/profile", {"json": {"display_name": "New Name"}}),
     )
     for method, path, kwargs in requests:
         response = getattr(client, method)(path, **kwargs)
@@ -75,6 +97,10 @@ def test_auth_routes_are_registered_and_enveloped() -> None:
     assert response.json()["message"].startswith("VALIDATION_ERROR:")
 
     response = client.get("/api/v1/auth/me")
+    assert response.status_code == 401
+    assert response.json()["message"].startswith("UNAUTHORIZED:")
+
+    response = client.get("/api/v1/profile")
     assert response.status_code == 401
     assert response.json()["message"].startswith("UNAUTHORIZED:")
 

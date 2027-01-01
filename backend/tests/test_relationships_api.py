@@ -114,9 +114,24 @@ class RelationshipQuery:
 class FakeRelationshipClient:
     def __init__(self):
         self.profiles = {
-            CLINICIAN_ID: {"role": "clinician", "created_at": "now", "updated_at": "now"},
-            PATIENT_ID: {"role": "patient", "created_at": "now", "updated_at": "now"},
-            OTHER_PATIENT_ID: {"role": "patient", "created_at": "now", "updated_at": "now"},
+            CLINICIAN_ID: {
+                "role": "clinician",
+                "display_name": "Dr. Ada",
+                "created_at": "now",
+                "updated_at": "now",
+            },
+            PATIENT_ID: {
+                "role": "patient",
+                "display_name": "Maya Chen",
+                "created_at": "now",
+                "updated_at": "now",
+            },
+            OTHER_PATIENT_ID: {
+                "role": "patient",
+                "display_name": None,
+                "created_at": "now",
+                "updated_at": "now",
+            },
         }
         self.requests: list[dict] = []
 
@@ -145,9 +160,12 @@ def test_pending_approval_grants_only_target_patient_and_revocation_removes_acce
 
     clinician_list = client.get("/api/v1/clinician-patient-requests")
     assert len(clinician_list.json()["data"]) == 1
+    assert clinician_list.json()["data"][0]["patient_display_name"] == "Maya Chen"
+    assert clinician_list.json()["data"][0]["clinician_display_name"] == "Dr. Ada"
     current_user[0] = UserProfile(user_id=PATIENT_ID, email="patient@example.test", role="patient")
     patient_list = client.get("/api/v1/clinician-patient-requests")
     assert patient_list.json()["data"][0]["clinician_id"] == CLINICIAN_ID
+    assert patient_list.json()["data"][0]["clinician_display_name"] == "Dr. Ada"
     approved = client.post(f"/api/v1/clinician-patient-requests/{request_id}/approve")
     assert approved.status_code == 200
     assert patient_access.has_approved_relationship(CLINICIAN_ID, PATIENT_ID)
@@ -157,6 +175,7 @@ def test_pending_approval_grants_only_target_patient_and_revocation_removes_acce
     assigned = client.get("/api/v1/patients")
     assert assigned.status_code == 200
     assert [profile["user_id"] for profile in assigned.json()["data"]] == [PATIENT_ID]
+    assert assigned.json()["data"][0]["display_name"] == "Maya Chen"
     assert "email" not in assigned.json()["data"][0]
 
     current_user[0] = UserProfile(user_id=PATIENT_ID, email="patient@example.test", role="patient")

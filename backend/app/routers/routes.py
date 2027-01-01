@@ -6,6 +6,8 @@ route modules.
 
 Endpoints (prefix ``/api/v1``):
 
+    * ``GET    /profile``
+    * ``PATCH  /profile``
     * ``POST   /clinician-patient-requests``
     * ``GET    /clinician-patient-requests``
     * ``POST   /clinician-patient-requests/{request_id}/approve``
@@ -34,10 +36,12 @@ from .attempts import router as attempts_router
 from .auth import router as auth_router
 from .calibrations import router as calibrations_router
 from .phrases import router as phrases_router
+from .profile import router as profile_router
 from .relationships import router as relationships_router
 
 router = APIRouter()
 router.include_router(auth_router)
+router.include_router(profile_router)
 router.include_router(relationships_router)
 router.include_router(attempts_router)
 router.include_router(phrases_router)

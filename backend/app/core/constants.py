@@ -169,6 +169,8 @@ PHRASE_PREVIEW_BPM_MAX: Final[float] = 70.0
 
 API_V1_PREFIX: Final[str] = "/api/v1"
 
+PROFILE_DISPLAY_NAME_MAX_LENGTH: Final[int] = 80
+
 
 def reference_object_path(phrase_id: str) -> str:
     """Return ``{phrase_id}/ref_55bpm.wav`` for Supabase ``phrases`` bucket."""

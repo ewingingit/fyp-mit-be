@@ -19,6 +19,7 @@ from ..models.dto import UserProfile
 from ..supabase_client import get_supabase_client
 
 Role = Literal["patient", "clinician"]
+_PROFILE_COLUMNS = "user_id,role,display_name,created_at,updated_at"
 
 
 
@@ -85,10 +86,13 @@ def _profile_from_row(row: Any, email: str | None = None) -> UserProfile:
     resolved_email = str(email or "")
     if not user_id or not resolved_email:
         raise AuthUnavailable("Account profile is unavailable.")
+    raw_display_name = row.get("display_name")
+    display_name = str(raw_display_name).strip() if raw_display_name is not None else None
     return UserProfile(
         user_id=user_id,
         email=resolved_email,
         role=role,
+        display_name=display_name or None,
         created_at=str(row["created_at"]) if row.get("created_at") else None,
         updated_at=str(row["updated_at"]) if row.get("updated_at") else None,
     )
@@ -99,7 +103,7 @@ def _profile_for_user(user_id: str, email: str | None = None) -> UserProfile:
         query = (
             get_supabase_client()
             .from_("user_profiles")
-            .select("user_id,role,created_at,updated_at")
+            .select(_PROFILE_COLUMNS)
             .eq("user_id", user_id)
             .maybe_single()
             .execute()
@@ -132,7 +136,7 @@ def _insert_profile(payload: Mapping[str, Any], *, email: str) -> UserProfile:
             get_supabase_client()
             .from_("user_profiles")
             .insert(dict(payload))
-            .select("user_id,role,created_at,updated_at")
+            .select(_PROFILE_COLUMNS)
             .single()
             .execute()
         )
@@ -313,6 +317,29 @@ def logout(access_token: str) -> None:
         _close_auth_client(auth)
 
 
+def update_profile(user: UserProfile, display_name: str | None) -> UserProfile:
+    """Persist the caller's editable profile fields without changing role or email."""
+
+    try:
+        result = (
+            get_supabase_client()
+            .from_("user_profiles")
+            .update({"display_name": display_name})
+            .eq("user_id", user.user_id)
+            .select(_PROFILE_COLUMNS)
+            .maybe_single()
+            .execute()
+        )
+        row = result.data if result else None
+        if row is None:
+            raise AuthUnavailable("Account profile is unavailable.")
+        return _profile_from_row(row, email=user.email)
+    except AuthUnavailable:
+        raise
+    except Exception as exc:
+        raise AuthUnavailable("Account profile could not be updated.") from exc
+
+
 def seed_demo_user(email: str, password: str, role: Role) -> UserProfile:
     """Create or refresh one development fixture through Auth administration."""
 
@@ -347,7 +374,7 @@ def seed_demo_user(email: str, password: str, role: Role) -> UserProfile:
         payload = _profile_payload(user, role)
         found = (
             client.from_("user_profiles")
-            .select("user_id,role,created_at,updated_at")
+            .select(_PROFILE_COLUMNS)
             .eq("user_id", payload["user_id"])
             .maybe_single()
             .execute()
@@ -358,7 +385,7 @@ def seed_demo_user(email: str, password: str, role: Role) -> UserProfile:
                 client.from_("user_profiles")
                 .update({"role": payload["role"]})
                 .eq("user_id", payload["user_id"])
-                .select("user_id,role,created_at,updated_at")
+                .select(_PROFILE_COLUMNS)
                 .single()
                 .execute()
             )
@@ -369,7 +396,7 @@ def seed_demo_user(email: str, password: str, role: Role) -> UserProfile:
         inserted = (
             client.from_("user_profiles")
             .insert(payload)
-            .select("user_id,role,created_at,updated_at")
+            .select(_PROFILE_COLUMNS)
             .single()
             .execute()
         )

@@ -27,7 +27,7 @@ Verified against `MITApp-be` at commit `1a9bc49` (2026-12-27), including source,
 - **Attempt scoring is asynchronous**: `POST /sessions/{id}/attempts` returns `201` with `evaluation_status: "pending"`. Poll `GET /attempts/{id}` until `completed` or `failed`. Then re-fetch the session for updated `current_phase`/scores/summary.
 - **No list/history endpoints for sessions.** There is no `GET /sessions`, no update/delete phrase, no get-phrase-by-id, no list-attempts. Keep session/attempt/phrase IDs in client storage (AsyncStorage/SQLite/file). Calibrations can be listed with `GET /api/v1/calibrations`.
 - Reference audio is **16 kHz mono 16-bit PCM WAV**, accessed only through `GET /phrases/{id}/reference-audio` (`reference_audio_path` is a private bucket path, not a URL). Response has no Range support — prefer downloading the WAV to a local file/blob for playback rather than relying on streaming/seeking.
-- CORS defaults allow only `http://localhost:8081`, `http://127.0.0.1:8081`, `http://localhost:19006`, `http://127.0.0.1:19006`; methods `GET, POST, DELETE, OPTIONS`; headers `Content-Type, Authorization`; credentials disabled. CORS matters for Expo Web; native Expo Go `fetch` is not CORS-restricted.
+- CORS defaults allow only `http://localhost:8081`, `http://127.0.0.1:8081`, `http://localhost:19006`, `http://127.0.0.1:19006`; methods `GET, POST, PATCH, DELETE, OPTIONS`; headers `Content-Type, Authorization`; credentials disabled. CORS matters for Expo Web; native Expo Go `fetch` is not CORS-restricted.
 - For a physical device, the backend must listen on the LAN (`uvicorn app.main:app --host 0.0.0.0 --port 8000`); the README's default `--port 8000` command binds `127.0.0.1` and is unreachable from a phone. Use `http://<PC-LAN-IP>:8000` (Android emulator: `http://10.0.2.2:8000`; iOS simulator: `http://127.0.0.1:8000`).
 
 ---
@@ -162,7 +162,9 @@ All timestamps are ISO-8601 UTC strings from Python `datetime.now(UTC).isoformat
 - `POST /api/v1/auth/login` accepts `{email,password}`. Success envelope data contains `authenticated`, `access_token`, `refresh_token`, `token_type`, `expires_in`, `expires_at`, and `profile` (`user_id`, Auth-authoritative `email`, `role`, timestamps).
 - `POST /api/v1/auth/refresh` accepts `{refresh_token}` and returns the rotated credentials and profile.
 - `POST /api/v1/auth/logout` requires `Authorization: Bearer <access_token>` and revokes the caller's refresh session when supported. Supabase access JWT remains valid until expiry; client must always delete both local tokens after logout.
-- `GET /api/v1/auth/me` requires a verified bearer token. FastAPI verifies it through Supabase Auth user lookup, then resolves role from `user_profiles`; never trust client-supplied role/IDs.
+- `GET /api/v1/auth/me` requires a verified bearer token. FastAPI verifies it through Supabase Auth user lookup, then resolves role from `user_profiles`; never trust client-supplied role/IDs. The returned profile includes optional `display_name`.
+- `GET /api/v1/profile` requires a verified bearer token and returns the caller's own profile (same shape as `/auth/me`). `PATCH /api/v1/profile` requires `{"display_name": string | null}` and updates only that field; unknown fields (`role`, `email`, `user_id`) return `422 VALIDATION_ERROR`. Display names are whitespace-normalized, 1–80 printable characters; blank/`null` clears the name. Storage failure returns `503 PROFILE_UNAVAILABLE`.
+- `GET /api/v1/patients` returns approved patient profile objects with `user_id`, `role`, optional `display_name`, and timestamps. `GET /api/v1/clinician-patient-requests` includes optional `clinician_display_name` and `patient_display_name` for display on access-management and profile screens.
 - Persist tokens only in platform secure storage (e.g. Expo SecureStore where available); attach access token as `Authorization: Bearer`. On 401, attempt refresh once, replace both tokens, then retry the original request only when safe; otherwise return to login. Do not log tokens.
 - Demo seed command: set local-only `MIT_DEMO_PASSWORD` (12–128 character disposable password), then run `python -m backend.app.scripts.seed_demo_accounts` from repository root. The command refuses `APP_ENVIRONMENT=production`.
 - `GET /health`, shared phrase list/reference audio, and transient preview without a calibration ID remain public. Calibration-dependent preview requires the owning patient. Persistent patient-data reads/writes require an owner or approved clinician relationship. Clinician overrides additionally require an approved relationship.
@@ -277,6 +279,22 @@ All timestamps are ISO-8601 UTC strings from Python `datetime.now(UTC).isoformat
 - Override sets only `passed: true`, `overridden: true`; leaves scores/status/errors untouched.
 - `tap_timestamps_ms`, `active_start_ms`, `active_end_ms`, recording filename/content-type are stored in DB but **not returned** in `AttemptResult`.
 
+### 5.5 `UserProfile`
+
+```json
+{
+  "user_id": "uuid",
+  "email": "patient@example.test",
+  "role": "patient",
+  "display_name": "Maya Chen",
+  "created_at": "2026-12-29T00:00:00+00:00",
+  "updated_at": "2026-12-30T00:00:00+00:00"
+}
+```
+
+- Returned by `GET /api/v1/profile`, `GET /api/v1/auth/me`, and as the `profile` field of login/refresh.
+- `email` is authoritative from Supabase Auth; `role` is server-resolved from `user_profiles`; `display_name` is optional and editable only through `PATCH /api/v1/profile`.
+
 ---
 
 ## 6. Endpoint reference
@@ -290,6 +308,14 @@ No params. Returns envelope:
 ```json
 { "code": 200, "message": "Service is healthy.", "data": { "status": "ok" } }
 ```
+
+### `GET /api/v1/profile` (200)
+
+Requires `Authorization: Bearer <access_token>`. No params. Returns envelope `message: "Profile retrieved successfully."`, `data: UserProfile`.
+
+### `PATCH /api/v1/profile` (200)
+
+Requires `Authorization: Bearer <access_token>`. JSON body requires `display_name` (`string | null`); no other fields accepted. Whitespace is trimmed/collapsed, blanks normalize to `null`, max 80 printable characters. Success envelope `message: "Profile updated successfully."`, `data: UserProfile`. Errors: `422 VALIDATION_ERROR`, `503 PROFILE_UNAVAILABLE`.
 
 ### `POST /api/v1/phrases` — create + synthesize + cache (201)
 
@@ -565,6 +591,7 @@ src/
   api/
     client.ts                      # base URL, fetch wrapper, error parsing, timeouts
     types.ts                       # contracts above
+    endpoints/profile.ts           # GET/PATCH /profile
     endpoints/phrases.ts           # create, list, fetchReferenceAudioBlob/uri
     endpoints/calibrations.ts      # createCalibration, getCalibration
     endpoints/sessions.ts          # createSession, getSession

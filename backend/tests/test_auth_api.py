@@ -22,6 +22,7 @@ def _profile(user_id: str = USER_ID, role: str = "patient"):
     return {
         "user_id": user_id,
         "role": role,
+        "display_name": "Dr. Ada",
         "created_at": "2026-12-29T00:00:00+00:00",
         "updated_at": "2026-12-29T00:00:00+00:00",
     }
@@ -88,6 +89,7 @@ def test_login_refresh_me_and_logout_use_profile_role_from_server(client, monkey
     assert login.json()["data"]["access_token"] == ACCESS_TOKEN
     assert login.json()["data"]["refresh_token"] == REFRESH_TOKEN
     assert login.json()["data"]["profile"]["role"] == "clinician"
+    assert login.json()["data"]["profile"]["display_name"] == "Dr. Ada"
 
     refreshed = client.post("/api/v1/auth/refresh", json={"refresh_token": REFRESH_TOKEN})
     assert refreshed.status_code == 200
@@ -96,6 +98,7 @@ def test_login_refresh_me_and_logout_use_profile_role_from_server(client, monkey
     me = client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {ACCESS_TOKEN}"})
     assert me.status_code == 200, me.text
     assert me.json()["data"]["role"] == "clinician"
+    assert me.json()["data"]["display_name"] == "Dr. Ada"
 
     logout = client.post("/api/v1/auth/logout", headers={"Authorization": f"Bearer {ACCESS_TOKEN}"})
     assert logout.status_code == 200
@@ -119,6 +122,7 @@ def test_auth_service_verifies_token_with_supabase_and_loads_role(monkeypatch):
     class ProfileQuery:
         def select(self, columns):
             assert "role" in columns
+            assert "display_name" in columns
             return self
 
         def eq(self, column, value):
@@ -150,6 +154,7 @@ def test_auth_service_verifies_token_with_supabase_and_loads_role(monkeypatch):
     assert profile.user_id == USER_ID
     assert profile.email == "doctor@example.test"
     assert profile.role == "clinician"
+    assert profile.display_name == "Dr. Ada"
 
 
 def test_signup_profile_failure_deletes_auth_user(monkeypatch):
